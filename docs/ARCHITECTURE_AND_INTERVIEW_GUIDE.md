@@ -74,9 +74,5 @@ VIGIL-UPDATED/
 
 ---
 
-## 4. Concise Interview Q&A Prompts
-- **"Walk me through what happens when a monitor goes down in VIGIL-AI."**
-  `workers/ping.js` opens a Watch `incidents` row and fires `triggerInvestigation()` to FastAPI `:8001`. LangGraph runs `triage`, then invokes 5 MCP tools concurrently via `asyncio.gather` across Watch (`monitors`), Stream (`log_entries`, `alert_events`), and Relay (`relay_deliveries`), plus `pgvector` similarity search (`incident_memory_vectors`). Groq (or deterministic fallback) returns `RCADiagnosis`, persists `awaiting_approval`, pauses before `execute_action`, and notifies the React War Room via Socket.IO.
-- **"How do you prevent an AI agent from modifying the wrong tenant's data?"**
-  Tenant `user_id` comes strictly from the verified JWT / team context (`resolveTeamOwner`) on the Node gateway, never from free-form LLM output, and `TelemetryRepository` and `InvestigationStore` enforce `user_id = %s` in every parameterized SQL statement.
+
 
