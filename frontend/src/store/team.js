@@ -24,5 +24,5 @@ export const useTeam = create(
 
 export const useCanEdit = () => {
   const role = useTeam(s => s.activeRole);
-  return role === 'admin' || role === 'member';
+  return role !== 'viewer';
 };
