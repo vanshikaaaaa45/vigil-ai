@@ -1,0 +1,253 @@
+"""Persistence and pgvector episodic memory store for VIGIL-AI investigations."""
+
+from __future__ import annotations
+
+import json
+from typing import Any, Callable, Optional
+from uuid import UUID
+
+from app.db import get_db_conn
+from app.telemetry_repo import _json_safe, _serialize_rows, embed_text, format_pgvector
+
+
+def _valid_uuid_or_none(value: Optional[str]) -> Optional[str]:
+    if not value:
+        return None
+    try:
+        return str(UUID(str(value).strip()))
+    except (ValueError, TypeError):
+        return None
+
+
+class InvestigationStore:
+    """Tenant-scoped CRUD store for `ai_investigations` and `incident_memory_vectors`."""
+
+    def __init__(self, conn_factory: Callable[..., Any] = get_db_conn) -> None:
+        self._conn_factory = conn_factory
+
+    def create_investigation(
+        self,
+        *,
+        user_id: str,
+        thread_id: str,
+        trigger_type: str,
+        title: str,
+        service_name: Optional[str] = None,
+        trigger_ref_id: Optional[str] = None,
+        severity: str = "high",
+    ) -> dict[str, Any]:
+        ref_uuid = _valid_uuid_or_none(trigger_ref_id)
+        with self._conn_factory() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO ai_investigations (
+                        user_id, thread_id, trigger_type, trigger_ref_id,
+                        service_name, title, severity, status
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, 'investigating')
+                    RETURNING *
+                    """,
+                    (user_id, thread_id, trigger_type, ref_uuid, service_name, title, severity),
+                )
+                row = cur.fetchone()
+            conn.commit()
+        return _json_safe(dict(row))
+
+    def update_investigation_diagnosis(
+        self,
+        *,
+        investigation_id: str,
+        user_id: str,
+        status: str,
+        severity: str,
+        service_name: Optional[str],
+        root_cause: str,
+        confidence: float,
+        blast_radius: list[dict[str, Any]],
+        evidence: dict[str, Any],
+        mcp_tool_calls: list[dict[str, Any]],
+        timeline: list[dict[str, Any]],
+        similar_incidents: list[dict[str, Any]],
+        proposed_action: Optional[dict[str, Any]],
+    ) -> Optional[dict[str, Any]]:
+        with self._conn_factory() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE ai_investigations
+                    SET status = %s,
+                        severity = %s,
+                        service_name = COALESCE(%s, service_name),
+                        root_cause = %s,
+                        confidence = %s,
+                        blast_radius = %s::jsonb,
+                        evidence = %s::jsonb,
+                        mcp_tool_calls = %s::jsonb,
+                        timeline = %s::jsonb,
+                        similar_incidents = %s::jsonb,
+                        proposed_action = %s::jsonb
+                    WHERE id = %s AND user_id = %s
+                    RETURNING *
+                    """,
+                    (
+                        status,
+                        severity,
+                        service_name,
+                        root_cause,
+                        float(confidence),
+                        json.dumps(_json_safe(blast_radius)),
+                        json.dumps(_json_safe(evidence)),
+                        json.dumps(_json_safe(mcp_tool_calls)),
+                        json.dumps(_json_safe(timeline)),
+                        json.dumps(_json_safe(similar_incidents)),
+                        json.dumps(_json_safe(proposed_action)) if proposed_action is not None else None,
+                        investigation_id,
+                        user_id,
+                    ),
+                )
+                row = cur.fetchone()
+            conn.commit()
+        return _json_safe(dict(row)) if row else None
+
+    def record_human_resolution(
+        self,
+        *,
+        investigation_id: str,
+        user_id: str,
+        decision: str,
+        human_comment: str,
+        decided_by: Optional[str],
+        status: str,
+        action_result: dict[str, Any],
+        postmortem_md: str,
+    ) -> Optional[dict[str, Any]]:
+        decided_uuid = _valid_uuid_or_none(decided_by) or _valid_uuid_or_none(user_id)
+        with self._conn_factory() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE ai_investigations
+                    SET human_decision = %s,
+                        human_comment = %s,
+                        decided_by = %s,
+                        decided_at = NOW(),
+                        status = %s,
+                        action_result = %s::jsonb,
+                        postmortem_md = %s
+                    WHERE id = %s AND user_id = %s
+                    RETURNING *
+                    """,
+                    (
+                        decision,
+                        human_comment,
+                        decided_uuid,
+                        status,
+                        json.dumps(_json_safe(action_result)),
+                        postmortem_md,
+                        investigation_id,
+                        user_id,
+                    ),
+                )
+                row = cur.fetchone()
+            conn.commit()
+        return _json_safe(dict(row)) if row else None
+
+    def mark_failed(self, *, investigation_id: str, user_id: str, error_msg: str) -> None:
+        with self._conn_factory() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE ai_investigations
+                    SET status = 'failed',
+                        root_cause = COALESCE(root_cause, %s)
+                    WHERE id = %s AND user_id = %s
+                    """,
+                    (error_msg, investigation_id, user_id),
+                )
+            conn.commit()
+
+    def save_episodic_memory(
+        self,
+        *,
+        investigation_id: str,
+        user_id: str,
+        service_name: Optional[str],
+        summary_text: str,
+        resolution_text: str,
+    ) -> dict[str, Any]:
+        vec_literal = format_pgvector(embed_text(f"{service_name or ''} {summary_text}".strip()))
+        with self._conn_factory() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO incident_memory_vectors (
+                        investigation_id, user_id, service_name,
+                        summary_text, resolution_text, embedding
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s::vector)
+                    RETURNING id, investigation_id, user_id, service_name,
+                              summary_text, resolution_text, created_at
+                    """,
+                    (
+                        investigation_id,
+                        user_id,
+                        service_name,
+                        summary_text,
+                        resolution_text,
+                        vec_literal,
+                    ),
+                )
+                row = cur.fetchone()
+            conn.commit()
+        return _json_safe(dict(row))
+
+    def get_investigation(self, *, investigation_id: str, user_id: str) -> Optional[dict[str, Any]]:
+        with self._conn_factory() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT *
+                    FROM ai_investigations
+                    WHERE id = %s AND user_id = %s
+                    """,
+                    (investigation_id, user_id),
+                )
+                row = cur.fetchone()
+        return _json_safe(dict(row)) if row else None
+
+    def list_investigations(
+        self,
+        *,
+        user_id: str,
+        status: Optional[str] = None,
+        limit: int = 25,
+    ) -> list[dict[str, Any]]:
+        row_limit = max(1, min(int(limit), 100))
+        with self._conn_factory() as conn:
+            with conn.cursor() as cur:
+                if status:
+                    cur.execute(
+                        """
+                        SELECT *
+                        FROM ai_investigations
+                        WHERE user_id = %s AND status = %s
+                        ORDER BY created_at DESC
+                        LIMIT %s
+                        """,
+                        (user_id, status, row_limit),
+                    )
+                else:
+                    cur.execute(
+                        """
+                        SELECT *
+                        FROM ai_investigations
+                        WHERE user_id = %s
+                        ORDER BY created_at DESC
+                        LIMIT %s
+                        """,
+                        (user_id, row_limit),
+                    )
+                rows = cur.fetchall()
+        return _serialize_rows(rows)
+

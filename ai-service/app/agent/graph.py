@@ -1,0 +1,173 @@
+"""Compiled LangGraph StateGraph + HITL runner for VIGIL-AI investigations."""
+
+from __future__ import annotations
+
+import uuid
+from typing import Any, Callable, Optional
+
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.graph import END, START, StateGraph
+
+from app.action_executor import ActionExecutor
+from app.agent.nodes import AgentDeps, create_agent_nodes
+from app.agent.schemas import ApprovalRequest, InvestigateRequest, InvestigationState
+from app.config import Settings, get_settings
+from app.investigation_store import InvestigationStore
+from app.mcp_client import VigilMCPClient, get_mcp_client
+
+
+def build_investigation_graph(deps: AgentDeps):
+    """Compile the stateful LangGraph SRE agent with HITL pause before remediation."""
+    nodes = create_agent_nodes(deps)
+    workflow = StateGraph(InvestigationState)
+
+    workflow.add_node("triage", nodes["triage"])
+    workflow.add_node("gather_telemetry", nodes["gather_telemetry"])
+    workflow.add_node("recall_memory", nodes["recall_memory"])
+    workflow.add_node("synthesize_rca", nodes["synthesize_rca"])
+    workflow.add_node("execute_action", nodes["execute_action"])
+    workflow.add_node("finalize_postmortem", nodes["finalize_postmortem"])
+
+    workflow.add_edge(START, "triage")
+    workflow.add_edge("triage", "gather_telemetry")
+    workflow.add_edge("gather_telemetry", "recall_memory")
+    workflow.add_edge("recall_memory", "synthesize_rca")
+    workflow.add_edge("synthesize_rca", "execute_action")
+    workflow.add_edge("execute_action", "finalize_postmortem")
+    workflow.add_edge("finalize_postmortem", END)
+
+    checkpointer = MemorySaver()
+    return workflow.compile(
+        checkpointer=checkpointer,
+        interrupt_before=["execute_action"],
+    )
+
+
+class InvestigationRunner:
+    """High-level orchestrator managing LangGraph threads + Postgres persistence."""
+
+    def __init__(
+        self,
+        *,
+        mcp_client: Optional[VigilMCPClient] = None,
+        store: Optional[InvestigationStore] = None,
+        action_executor: Optional[ActionExecutor] = None,
+        settings: Optional[Settings] = None,
+        llm_fn: Optional[Callable[..., Any]] = None,
+    ) -> None:
+        self.settings = settings or get_settings()
+        self.mcp_client = mcp_client or get_mcp_client()
+        self.store = store or InvestigationStore()
+        self.action_executor = action_executor or ActionExecutor(settings=self.settings)
+        self.deps = AgentDeps(
+            mcp_client=self.mcp_client,
+            store=self.store,
+            action_executor=self.action_executor,
+            settings=self.settings,
+            llm_fn=llm_fn,
+        )
+        self.graph = build_investigation_graph(self.deps)
+
+    async def start_investigation(self, req: InvestigateRequest) -> dict[str, Any]:
+        """Create DB record and run LangGraph until HITL pause before `execute_action`."""
+        thread_id = f"vigil-{uuid.uuid4().hex[:16]}"
+        record = self.store.create_investigation(
+            user_id=req.user_id,
+            thread_id=thread_id,
+            trigger_type=req.trigger_type,
+            title=req.title,
+            service_name=req.service_name,
+            trigger_ref_id=req.trigger_ref_id,
+        )
+        investigation_id = str(record["id"])
+        config = {"configurable": {"thread_id": thread_id}}
+
+        initial_state: InvestigationState = {
+            "investigation_id": investigation_id,
+            "thread_id": thread_id,
+            "user_id": req.user_id,
+            "trigger_type": req.trigger_type,
+            "trigger_ref_id": req.trigger_ref_id,
+            "service_name": req.service_name,
+            "title": req.title,
+            "symptom": req.symptom,
+            "window_minutes": req.window_minutes,
+            "mcp_tool_calls": [],
+            "timeline": [],
+            "similar_incidents": [],
+        }
+
+        try:
+            await self.graph.ainvoke(initial_state, config=config)
+        except Exception as exc:
+            self.store.mark_failed(
+                investigation_id=investigation_id,
+                user_id=req.user_id,
+                error_msg=f"Investigation failed: {exc}",
+            )
+            raise
+
+        saved = self.store.get_investigation(investigation_id=investigation_id, user_id=req.user_id)
+        return saved or dict(record)
+
+    async def resolve_investigation(
+        self,
+        *,
+        investigation_id: str,
+        req: ApprovalRequest,
+    ) -> Optional[dict[str, Any]]:
+        """Resume paused LangGraph thread after human approve/reject decision."""
+        existing = self.store.get_investigation(investigation_id=investigation_id, user_id=req.user_id)
+        if not existing:
+            return None
+        if existing.get("status") != "awaiting_approval":
+            return existing
+
+        thread_id = existing["thread_id"]
+        config = {"configurable": {"thread_id": thread_id}}
+        snapshot = self.graph.get_state(config)
+
+        human_patch = {
+            "human_decision": req.decision,
+            "human_comment": req.comment,
+            "decided_by": req.decided_by or req.user_id,
+        }
+
+        if snapshot and snapshot.next:
+            self.graph.update_state(config, human_patch)
+            await self.graph.ainvoke(None, config=config)
+        else:
+            # Fallback if process restarted and in-memory checkpointer lost this thread_id
+            nodes = create_agent_nodes(self.deps)
+            rehydrated: InvestigationState = {
+                "investigation_id": str(existing["id"]),
+                "thread_id": thread_id,
+                "user_id": str(existing["user_id"]),
+                "trigger_type": existing.get("trigger_type", "manual"),
+                "service_name": existing.get("service_name"),
+                "title": existing.get("title", ""),
+                "severity": existing.get("severity", "high"),
+                "root_cause": existing.get("root_cause", ""),
+                "confidence": float(existing.get("confidence", 0.0)),
+                "blast_radius": existing.get("blast_radius") or [],
+                "similar_incidents": existing.get("similar_incidents") or [],
+                "proposed_action": existing.get("proposed_action") or {},
+                "timeline": existing.get("timeline") or [],
+                **human_patch,
+            }
+            step1 = await nodes["execute_action"](rehydrated)
+            rehydrated.update(step1)
+            await nodes["finalize_postmortem"](rehydrated)
+
+        return self.store.get_investigation(investigation_id=investigation_id, user_id=req.user_id)
+
+
+_runner: Optional[InvestigationRunner] = None
+
+
+def get_runner() -> InvestigationRunner:
+    global _runner
+    if _runner is None:
+        _runner = InvestigationRunner()
+    return _runner
+
