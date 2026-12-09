@@ -28,7 +28,7 @@ jobs:
           pip install -r requirements.txt
 
       - name: Run Phase 1-3 LangGraph & MCP tests
-        run: pytest -v tests/
+        run: python -m pytest -v tests/
 
   backend-checks:
     name: Node.js Backend Syntax Check
