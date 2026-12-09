@@ -58,7 +58,11 @@ jobs:
           node --check controllers/monitors.js
           node --check workers/ping.js
           node --check services/aiClient.js
+          node --check utils/ssrfGuard.js
           node --check migrations/run.js
+
+      - name: Run Node security unit tests
+        run: node --test tests/ssrfGuard.test.js
 
   frontend-build:
     name: React Frontend Vite Build

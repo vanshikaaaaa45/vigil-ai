@@ -1,5 +1,6 @@
 const { query } = require('../config/db');
 const { addMonitorJob, removeMonitorJob } = require('../workers/ping');
+const { assertSafeOutboundUrl } = require('../utils/ssrfGuard');
 
 // ── GET all monitors (with 30d uptime %) ─────────────────────────
 exports.list = async (req, res) => {
@@ -51,6 +52,12 @@ exports.create = async (req, res) => {
     const { name, url, method='GET', interval_seconds=60, timeout_ms=5000, expected_status=200, notify_email=true, sla_ms=null } = req.body;
     if (!name || !url) return res.status(400).json({ error: 'name and url required' });
 
+    try {
+      await assertSafeOutboundUrl(url);
+    } catch (err) {
+      return res.status(400).json({ error: err.message });
+    }
+
     // Free plan: max 3 monitors
     const { rows: cnt } = await query(
       "SELECT COUNT(*) FROM monitors WHERE user_id=$1 AND status!='deleted'", [req.dataUserId || req.user.id]
@@ -75,6 +82,13 @@ exports.create = async (req, res) => {
 exports.update = async (req, res) => {
   try {
     const { name, url, method, interval_seconds, timeout_ms, expected_status, notify_email, status } = req.body;
+    if (url) {
+      try {
+        await assertSafeOutboundUrl(url);
+      } catch (err) {
+        return res.status(400).json({ error: err.message });
+      }
+    }
     const { rows } = await query(
       `UPDATE monitors SET
          name=COALESCE($1,name), url=COALESCE($2,url), method=COALESCE($3,method),

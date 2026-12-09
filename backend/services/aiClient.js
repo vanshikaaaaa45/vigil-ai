@@ -1,4 +1,6 @@
 const axios = require('axios');
+const { query } = require('../config/db');
+const { sendSlack } = require('./email');
 
 const AI_SERVICE_URL = (process.env.AI_SERVICE_URL || 'http://localhost:8001').replace(/\/$/, '');
 const INTERNAL_SECRET = process.env.INTERNAL_SERVICE_SECRET || 'dev-internal-secret-change-me';
@@ -16,6 +18,57 @@ function getAiConfig() {
 function emitInvestigationEvent(userId, payload) {
   if (_io && userId) {
     _io.to(`user:${userId}`).emit('ai:investigation', payload);
+  }
+}
+
+async function notifyHitlChannels(userId, investigation) {
+  if (!investigation || investigation.status !== 'awaiting_approval') return;
+  try {
+    const { rows } = await query(
+      'SELECT slack_webhook_url, discord_webhook_url FROM notification_settings WHERE user_id=$1 LIMIT 1',
+      [userId]
+    );
+    const ns = rows[0];
+    if (!ns) return;
+
+    const appUrl = (process.env.FRONTEND_URL || 'http://localhost:5173').replace(/\/$/, '');
+    const warRoomUrl = `${appUrl}/investigate`;
+    const actionLabel = investigation.proposed_action?.target_label || 'Review remediation';
+    const rootCause = String(investigation.root_cause || '').slice(0, 260);
+    const pct = Math.round(Number(investigation.confidence || 0) * 100);
+
+    if (ns.slack_webhook_url) {
+      await sendSlack(
+        ns.slack_webhook_url,
+        `*AI SRE Approval Required* (${String(investigation.severity || 'high').toUpperCase()}, ${pct}% conf)\n` +
+          `*Incident:* ${investigation.title}\n` +
+          `*Root Cause:* ${rootCause}\n` +
+          `*Proposed Fix:* ${actionLabel}\n` +
+          `<${warRoomUrl}|Open AI War Room to Approve →>`,
+        ':robot_face:'
+      );
+    }
+
+    if (ns.discord_webhook_url) {
+      await axios.post(ns.discord_webhook_url, {
+        embeds: [
+          {
+            title: `🤖 AI SRE Approval Required: ${investigation.title}`,
+            description: `${rootCause}\n\n**Proposed Action:** ${actionLabel}\n[Open AI War Room](${warRoomUrl})`,
+            color: 16351232,
+            fields: [
+              { name: 'Severity', value: String(investigation.severity || 'high').toUpperCase(), inline: true },
+              { name: 'Confidence', value: `${pct}%`, inline: true },
+              { name: 'Trigger', value: String(investigation.trigger_type || 'auto'), inline: true },
+            ],
+            footer: { text: 'VIGIL-AI Human-in-the-Loop Gate' },
+            timestamp: new Date().toISOString(),
+          },
+        ],
+      });
+    }
+  } catch (err) {
+    console.warn('[vigil-ai] HITL webhook notify failed:', err.message);
   }
 }
 
@@ -43,6 +96,7 @@ async function triggerInvestigation({
       { timeout: 25_000 }
     );
     emitInvestigationEvent(userId, data);
+    notifyHitlChannels(userId, data).catch(() => {});
     return data;
   } catch (err) {
     console.warn('[vigil-ai] triggerInvestigation skipped:', err.response?.data || err.message);

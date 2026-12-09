@@ -2,6 +2,7 @@ const crypto = require('crypto');
 const axios  = require('axios');
 const { query } = require('../config/db');
 const { trackUsage } = require('../services/usage');   // ← Phase 1A
+const { assertSafeOutboundUrl } = require('../utils/ssrfGuard');
 
 // ── CHANNELS ─────────────────────────────────────────────────────
 exports.listChannels = async (req, res) => {
@@ -64,6 +65,12 @@ exports.addListener = async (req, res) => {
   try {
     const { url, name='service' } = req.body;
     if (!url) return res.status(400).json({ error: 'url required' });
+
+    try {
+      await assertSafeOutboundUrl(url);
+    } catch (err) {
+      return res.status(400).json({ error: err.message });
+    }
 
     const { rows: ch } = await query(
       'SELECT id FROM relay_channels WHERE id=$1 AND user_id=$2',
