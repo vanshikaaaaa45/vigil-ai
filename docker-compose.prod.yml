@@ -1,0 +1,128 @@
+# Production Docker Compose for AWS EC2 (images pulled from AWS ECR)
+# Security: ONLY Nginx frontend (port 80) is exposed publicly.
+# postgres, redis, ai-service, and backend stay private inside vigil-net.
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: vigil-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-vigil}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POSTGRES_DB: ${POSTGRES_DB:-vigil}
+    volumes:
+      - vigil_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-vigil} -d ${POSTGRES_DB:-vigil}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - vigil-net
+
+  redis:
+    image: redis:7-alpine
+    container_name: vigil-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - vigil_redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - vigil-net
+
+  ai-service:
+    image: ${AWS_ECR_REGISTRY}/${ECR_REPO_PREFIX:-vigil-ai}-ai-service:${IMAGE_TAG:-latest}
+    container_name: vigil-ai-service
+    restart: unless-stopped
+    environment:
+      PORT: 8001
+      DATABASE_URL: postgresql://${POSTGRES_USER:-vigil}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-vigil}
+      REDIS_URL: redis://redis:6379
+      VIGIL_BACKEND_URL: http://backend:5001
+      INTERNAL_SERVICE_SECRET: ${INTERNAL_SERVICE_SECRET:?INTERNAL_SERVICE_SECRET is required}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GROQ_MODEL: ${GROQ_MODEL:-openai/gpt-oss-120b}
+      GROQ_FAST_MODEL: ${GROQ_FAST_MODEL:-openai/gpt-oss-20b}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - vigil-net
+
+  backend:
+    image: ${AWS_ECR_REGISTRY}/${ECR_REPO_PREFIX:-vigil-ai}-backend:${IMAGE_TAG:-latest}
+    container_name: vigil-backend
+    restart: unless-stopped
+    environment:
+      PORT: 5001
+      NODE_ENV: production
+      DATABASE_URL: postgresql://${POSTGRES_USER:-vigil}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-vigil}
+      REDIS_URL: redis://redis:6379
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
+      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?JWT_REFRESH_SECRET is required}
+      FRONTEND_URL: ${FRONTEND_URL:?FRONTEND_URL is required}
+      AI_SERVICE_URL: http://ai-service:8001
+      INTERNAL_SERVICE_SECRET: ${INTERNAL_SERVICE_SECRET:?INTERNAL_SERVICE_SECRET is required}
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET:-vigil_prod_webhook_secret}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      ai-service:
+        condition: service_started
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - vigil-net
+
+  frontend:
+    image: ${AWS_ECR_REGISTRY}/${ECR_REPO_PREFIX:-vigil-ai}-frontend:${IMAGE_TAG:-latest}
+    container_name: vigil-frontend
+    restart: unless-stopped
+    ports:
+      - "80:80"
+    depends_on:
+      - backend
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - vigil-net
+
+volumes:
+  vigil_pgdata:
+  vigil_redisdata:
+
+networks:
+  vigil-net:
+    driver: bridge
+

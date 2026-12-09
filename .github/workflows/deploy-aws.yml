@@ -1,0 +1,72 @@
+name: Deploy VIGIL-AI to AWS
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  deploy:
+    name: Build -> Push to ECR -> Deploy to EC2
+    # Runs manually anytime, or on push once repo variable AWS_DEPLOY_ENABLED=true is set
+    if: github.event_name == 'workflow_dispatch' || vars.AWS_DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+
+    env:
+      ECR_REPO_PREFIX: vigil-ai
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push images to ECR
+        env:
+          REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          TAG: ${{ github.sha }}
+        run: |
+          for svc in ai-service backend frontend; do
+            REPO="${REGISTRY}/${ECR_REPO_PREFIX}-${svc}"
+            docker build -t "${REPO}:${TAG}" -t "${REPO}:latest" "./${svc}"
+            docker push "${REPO}:${TAG}"
+            docker push "${REPO}:latest"
+          done
+
+      - name: Deploy updated stack to EC2 over SSH
+        env:
+          REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          AWS_REGION_VAL: ${{ secrets.AWS_REGION }}
+          EC2_HOST_VAL: ${{ secrets.EC2_HOST }}
+          EC2_USER_VAL: ${{ secrets.EC2_USER }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "${{ secrets.EC2_SSH_KEY }}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H "$EC2_HOST_VAL" >> ~/.ssh/known_hosts
+
+          scp -i ~/.ssh/deploy_key docker-compose.prod.yml "${EC2_USER_VAL}@${EC2_HOST_VAL}:~/vigil-ai/docker-compose.prod.yml"
+          scp -i ~/.ssh/deploy_key -r deploy "${EC2_USER_VAL}@${EC2_HOST_VAL}:~/vigil-ai/"
+
+          ssh -i ~/.ssh/deploy_key "${EC2_USER_VAL}@${EC2_HOST_VAL}" bash -s <<EOF
+            set -euo pipefail
+            cd ~/vigil-ai
+            aws ecr get-login-password --region "${AWS_REGION_VAL}" | docker login --username AWS --password-stdin "${REGISTRY}"
+            grep -q '^AWS_ECR_REGISTRY=' .env || echo "AWS_ECR_REGISTRY=${REGISTRY}" >> .env
+            sed -i "s|^AWS_ECR_REGISTRY=.*|AWS_ECR_REGISTRY=${REGISTRY}|" .env
+            docker compose --env-file .env -f docker-compose.prod.yml pull
+            docker compose --env-file .env -f docker-compose.prod.yml up -d --remove-orphans
+            docker image prune -f
+            sleep 5
+            curl -fsS http://localhost/api/health
+          EOF
+
