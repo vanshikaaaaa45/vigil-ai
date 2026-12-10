@@ -61,6 +61,9 @@ const worker = new Worker(
 
     const monitor = rows[0];
 
+    // Simulated demo monitors are controlled by AI War Room / simulateOutage
+    if (String(monitor.url).includes('vigil-demo.internal')) return;
+
     // ── Skip if in maintenance window ─────────────────────────────
     const inMaintenance = await isInMaintenance(monitorId);
     if (inMaintenance) {
@@ -210,7 +213,10 @@ worker.on('failed', (job, err) =>
 const scheduleAll = async () => {
   try {
     const { rows } = await query("SELECT * FROM monitors WHERE status='active'");
-    for (const m of rows) await addMonitorJob(m);
+    for (const m of rows) {
+      if (String(m.url).includes('vigil-demo.internal')) continue;
+      await addMonitorJob(m);
+    }
     console.log(`✓ Scheduled ${rows.length} monitors`);
   } catch (err) {
     console.error('scheduleAll failed:', err.message);

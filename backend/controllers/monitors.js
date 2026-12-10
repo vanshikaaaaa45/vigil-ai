@@ -58,9 +58,10 @@ exports.create = async (req, res) => {
       return res.status(400).json({ error: err.message });
     }
 
-    // Free plan: max 3 monitors
+    // Free plan: max 3 real monitors (exclude simulated demo monitor)
     const { rows: cnt } = await query(
-      "SELECT COUNT(*) FROM monitors WHERE user_id=$1 AND status!='deleted'", [req.dataUserId || req.user.id]
+      "SELECT COUNT(*) FROM monitors WHERE user_id=$1 AND status!='deleted' AND url NOT LIKE '%vigil-demo.internal%'",
+      [req.dataUserId || req.user.id]
     );
     if (req.user.plan === 'free' && Number(cnt[0].count) >= 3)
       return res.status(403).json({ error: 'Free plan allows max 3 monitors. Upgrade to Pro.' });

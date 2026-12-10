@@ -128,7 +128,7 @@ exports.simulateOutage = async (req, res) => {
     if (!monitor) {
       const inserted = await query(
         `INSERT INTO monitors (user_id, name, url, method, interval_seconds, timeout_ms, expected_status, sla_ms, status, last_status, last_checked_at, last_response_ms)
-         VALUES ($1, 'Payments Checkout API', $2, 'GET', 60, 5000, 200, 1000, 'active', 'down', NOW(), 5140)
+         VALUES ($1, 'payments-api Checkout', $2, 'GET', 60, 5000, 200, 1000, 'active', 'down', NOW(), 5140)
          RETURNING *`,
         [userId, monitorUrl]
       );
@@ -136,7 +136,7 @@ exports.simulateOutage = async (req, res) => {
     } else {
       const updated = await query(
         `UPDATE monitors
-         SET last_status='down', last_checked_at=NOW(), last_response_ms=5140
+         SET name='payments-api Checkout', last_status='down', last_checked_at=NOW(), last_response_ms=5140
          WHERE id=$1 RETURNING *`,
         [monitor.id]
       );

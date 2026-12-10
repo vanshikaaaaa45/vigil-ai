@@ -1,7 +1,7 @@
 const { query } = require('../config/db');
 
 const PLANS = {
-  free: { monitors: 3, relay_channels: 1, log_retention_days: 7  },
+  free: { monitors: 3, relay_channels: 3, log_retention_days: 7  },
   pro:  { monitors: 50, relay_channels: 20, log_retention_days: 30 },
   team: { monitors: 200, relay_channels: 100, log_retention_days: 90 },
 };
@@ -19,16 +19,16 @@ const checkLimit = (resource) => async (req, res, next) => {
     const limit = PLANS[plan]?.[resource];
     if (!limit) return next(); // unknown resource = no limit
 
-    // Count current usage
+    // Count current usage (exclude simulated demo resources)
     let countQuery;
     if (resource === 'monitors') {
       countQuery = await query(
-        `SELECT COUNT(*) cnt FROM monitors WHERE user_id=$1 AND status != 'deleted'`,
+        `SELECT COUNT(*) cnt FROM monitors WHERE user_id=$1 AND status != 'deleted' AND url NOT LIKE '%vigil-demo.internal%'`,
         [req.user.id]
       );
     } else if (resource === 'relay_channels') {
       countQuery = await query(
-        'SELECT COUNT(*) cnt FROM relay_channels WHERE user_id=$1',
+        `SELECT COUNT(*) cnt FROM relay_channels WHERE user_id=$1 AND slug != 'billing-webhooks'`,
         [req.user.id]
       );
     }

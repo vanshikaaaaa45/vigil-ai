@@ -432,11 +432,11 @@ export default function Watch() {
             </div>
           ) : (
             <>
-              <div className="thead" style={{ gridTemplateColumns: '2fr 100px 90px 160px 80px 180px' }}>
+              <div className="thead" style={{ gridTemplateColumns: '2fr 95px 85px 175px 95px 185px', gap: 10 }}>
                 <span>Endpoint</span><span>Status</span><span>Response</span><span>Uptime (30 checks)</span><span>Checked</span><span>Actions</span>
               </div>
               {monitors.map(m => (
-                <div key={m.id} className="trow" style={{ gridTemplateColumns: '2fr 100px 90px 160px 80px 180px', opacity: m.status === 'paused' ? 0.5 : 1 }}>
+                <div key={m.id} className="trow" style={{ gridTemplateColumns: '2fr 95px 85px 175px 95px 185px', gap: 10, opacity: m.status === 'paused' ? 0.5 : 1 }}>
                   <div>
                     <div className="tname" style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
                       {m.name}
