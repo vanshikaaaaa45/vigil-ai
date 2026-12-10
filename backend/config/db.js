@@ -1,9 +1,19 @@
-console.log("👉 DATABASE_URL =", process.env.DATABASE_URL);
 const { Pool } = require('pg');
 
+const dbUrl = process.env.DATABASE_URL || '';
+const isLocalDockerDb =
+  dbUrl.includes('@postgres:') ||
+  dbUrl.includes('@localhost:') ||
+  dbUrl.includes('@127.0.0.1:') ||
+  dbUrl.includes('sslmode=disable');
+
+const useSsl =
+  process.env.DB_SSL === 'true' ||
+  (process.env.NODE_ENV === 'production' && process.env.DB_SSL !== 'false' && !isLocalDockerDb);
+
 const pool = new Pool({
-  connectionString: process.env.DATABASE_URL,
-  ssl: process.env.NODE_ENV === 'production' ? { rejectUnauthorized: false } : false,
+  connectionString: dbUrl,
+  ssl: useSsl ? { rejectUnauthorized: false } : false,
   max: 20,
   idleTimeoutMillis: 30000,
   connectionTimeoutMillis: 2000,

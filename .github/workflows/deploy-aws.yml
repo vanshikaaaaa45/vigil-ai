@@ -66,7 +66,15 @@ jobs:
             docker compose --env-file .env -f docker-compose.prod.yml pull
             docker compose --env-file .env -f docker-compose.prod.yml up -d --remove-orphans
             docker image prune -f
-            sleep 5
-            curl -fsS http://localhost/api/health
+            for i in \$(seq 1 12); do
+              if curl -fsS http://localhost/api/health; then
+                echo "Health check passed!"
+                exit 0
+              fi
+              echo "Waiting for backend migrations/startup (\$i/12)..."
+              sleep 5
+            done
+            docker logs --tail 30 vigil-backend
+            exit 1
           EOF
 
