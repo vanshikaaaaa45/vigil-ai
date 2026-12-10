@@ -15,12 +15,13 @@ const signRefresh = (userId) =>
 const hashStr = (s) => crypto.createHash('sha256').update(s).digest('hex');
 
 const isProd = process.env.NODE_ENV === 'production';
+const useSecureCookie = (process.env.FRONTEND_URL || '').startsWith('https://');
 
 const setCookie = (res, token) =>
   res.cookie('vigil_rt', token, {
     httpOnly: true,
-    secure:   isProd,
-    sameSite: isProd ? 'none' : 'lax',  // 'none' required for cross-origin (Vercel→Railway)
+    secure:   useSecureCookie,
+    sameSite: useSecureCookie ? 'none' : 'lax',
     maxAge:   7 * 24 * 60 * 60 * 1000,
   });
 
@@ -32,14 +33,15 @@ exports.register = async (req, res) => {
     if (!name?.trim() || !emailInput || !password)
       return res.status(400).json({ error: 'Name, email and password are required' });
 
-    if (!validator.isEmail(emailInput))
+    const normalizedEmail = String(emailInput || '').trim().toLowerCase();
+    if (!validator.isEmail(normalizedEmail))
       return res.status(400).json({ error: 'Invalid email address' });
 
     if (password.length < 8)
       return res.status(400).json({ error: 'Password must be at least 8 characters' });
 
     const { rows: existing } = await query(
-      'SELECT id FROM users WHERE email = $1', [emailInput.toLowerCase()]
+      'SELECT id FROM users WHERE email = $1', [normalizedEmail]
     );
     if (existing[0])
       return res.status(409).json({ error: 'An account with this email already exists' });
@@ -52,7 +54,7 @@ exports.register = async (req, res) => {
       `INSERT INTO users (name, email, password_hash, verify_token, verify_token_exp)
        VALUES ($1,$2,$3,$4,$5)
        RETURNING id, name, email, plan, email_verified`,
-      [name.trim(), emailInput.toLowerCase(), password_hash, verify_token, verify_token_exp]
+      [name.trim(), normalizedEmail, password_hash, verify_token, verify_token_exp]
     );
     const user = rows[0];
 
@@ -88,13 +90,16 @@ exports.login = async (req, res) => {
     if (!emailInput || !password)
       return res.status(400).json({ error: 'Email and password required' });
 
+    const normalizedEmail = String(emailInput || '').trim().toLowerCase();
     const { rows } = await query(
       'SELECT id, name, email, password_hash, plan, email_verified FROM users WHERE email = $1',
-      [emailInput.toLowerCase()]
+      [normalizedEmail]
     );
     const user = rows[0];
-    if (!user || !(await bcrypt.compare(password, user.password_hash)))
-      return res.status(401).json({ error: 'Invalid email or password' });
+    if (!user)
+      return res.status(404).json({ error: 'This email does not exist. Please sign up first.' });
+    if (!(await bcrypt.compare(password, user.password_hash)))
+      return res.status(401).json({ error: 'Incorrect password' });
 
     const accessToken  = signAccess(user.id);
     const refreshToken = signRefresh(user.id);
@@ -139,7 +144,7 @@ exports.logout = async (req, res) => {
   try {
     const token = req.cookies?.vigil_rt;
     if (token) await query('DELETE FROM refresh_tokens WHERE token_hash=$1', [hashStr(token)]);
-    res.clearCookie('vigil_rt', { httpOnly: true, secure: isProd, sameSite: isProd ? 'none' : 'lax' });
+    res.clearCookie('vigil_rt', { httpOnly: true, secure: useSecureCookie, sameSite: useSecureCookie ? 'none' : 'lax' });
     res.json({ message: 'Logged out' });
   } catch {
     res.status(500).json({ error: 'Logout failed' });
@@ -172,18 +177,20 @@ exports.forgotPassword = async (req, res) => {
     const { email: emailInput } = req.body;
     if (!emailInput) return res.status(400).json({ error: 'Email required' });
 
-    const { rows } = await query('SELECT id, name, email FROM users WHERE email=$1', [emailInput.toLowerCase()]);
+    const normalizedEmail = String(emailInput || '').trim().toLowerCase();
+    const { rows } = await query('SELECT id, name, email FROM users WHERE email=$1', [normalizedEmail]);
 
-    if (rows[0]) {
-      const token = crypto.randomBytes(32).toString('hex');
-      await query(
-        `UPDATE users SET reset_token=$1, reset_token_exp=NOW()+INTERVAL '1 hour' WHERE id=$2`,
-        [token, rows[0].id]
-      );
-      email.sendPasswordReset(rows[0], token).catch(console.error);
+    if (!rows[0]) {
+      return res.status(404).json({ error: 'This email does not exist in our records.' });
     }
-    // Always same response to prevent email enumeration
-    res.json({ message: 'If that email exists, a reset link has been sent.' });
+
+    const token = crypto.randomBytes(32).toString('hex');
+    await query(
+      `UPDATE users SET reset_token=$1, reset_token_exp=NOW()+INTERVAL '1 hour' WHERE id=$2`,
+      [token, rows[0].id]
+    );
+    email.sendPasswordReset(rows[0], token).catch(console.error);
+    res.json({ message: 'Password reset link sent! Check your inbox (and spam folder).' });
   } catch {
     res.status(500).json({ error: 'Failed' });
   }

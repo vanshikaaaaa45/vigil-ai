@@ -5,12 +5,21 @@ import api from '../api/client';
 export default function Forgot() {
   const [email, setEmail] = useState('');
   const [sent, setSent] = useState(false);
+  const [err, setErr] = useState('');
   const [loading, setLoading] = useState(false);
 
   const submit = async (e) => {
-    e.preventDefault(); setLoading(true);
-    await api.post('/auth/forgot-password', { email }).catch(() => {});
-    setSent(true); setLoading(false);
+    e.preventDefault();
+    setErr('');
+    setLoading(true);
+    try {
+      await api.post('/auth/forgot-password', { email });
+      setSent(true);
+    } catch (e2) {
+      setErr(e2.response?.data?.error || 'Unable to send reset email. Please try again.');
+    } finally {
+      setLoading(false);
+    }
   };
 
   return (
@@ -26,11 +35,12 @@ export default function Forgot() {
             <div style={{ textAlign:'center' }}>
               <div style={{ fontSize:32, marginBottom:12 }}>📬</div>
               <p style={{ color:'var(--muted)', fontFamily:'DM Mono', fontSize:13, lineHeight:1.7 }}>
-                If that email exists, a reset link has been sent. Check your inbox (and spam folder).
+                Reset link sent to <strong style={{ color:'var(--text)' }}>{email}</strong>. Check your inbox (and spam folder).
               </p>
             </div>
           ) : (
             <form onSubmit={submit}>
+              {err && <div className="err-box">{err}</div>}
               <div className="field"><label className="label">Email address</label><input className="input" type="email" placeholder="you@company.com" value={email} onChange={e=>setEmail(e.target.value)} required /></div>
               <button type="submit" className="btn btn-primary" style={{ width:'100%', padding:11 }} disabled={loading}>
                 {loading ? 'Sending…' : 'Send reset link →'}
