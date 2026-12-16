@@ -78,6 +78,10 @@ def _ensure_minimal_schema(conn) -> bool:
               mode VARCHAR(20) NOT NULL DEFAULT 'pipeline',
               agent_trace JSONB NOT NULL DEFAULT '[]',
               merge_count INTEGER NOT NULL DEFAULT 0,
+              diagnosis_mode VARCHAR(32) NOT NULL DEFAULT 'pipeline_heuristic',
+              fallback_reason TEXT,
+              incomplete BOOLEAN NOT NULL DEFAULT FALSE,
+              budget_exhausted BOOLEAN NOT NULL DEFAULT FALSE,
               created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
               updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             )
