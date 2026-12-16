@@ -9,26 +9,20 @@ on:
 jobs:
   ai-service-tests:
     name: Python AI Service (Pytest + Real pgvector Postgres)
-    runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: pgvector/pgvector:pg16
-        env:
-          POSTGRES_USER: vigil
-          POSTGRES_PASSWORD: vigil_ci_pass
-          POSTGRES_DB: vigil
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U vigil -d vigil"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: ai-service
     steps:
       - uses: actions/checkout@v4
+
+      - name: Start PostgreSQL 16 + pgvector
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql postgresql-16-pgvector
+          sudo systemctl start postgresql
+          sudo -u postgres psql -c "CREATE USER vigil WITH SUPERUSER PASSWORD 'vigil_ci_pass';"
+          sudo -u postgres psql -c "CREATE DATABASE vigil OWNER vigil;"
 
       - uses: actions/setup-python@v5
         with:
@@ -53,35 +47,20 @@ jobs:
 
   backend-checks:
     name: Node.js Backend (Tests + Real Postgres & Redis)
-    runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: pgvector/pgvector:pg16
-        env:
-          POSTGRES_USER: vigil
-          POSTGRES_PASSWORD: vigil_ci_pass
-          POSTGRES_DB: vigil
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U vigil -d vigil"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
-      redis:
-        image: redis:7-alpine
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 5s
-          --health-timeout 3s
-          --health-retries 10
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: backend
     steps:
       - uses: actions/checkout@v4
+
+      - name: Start PostgreSQL 16 + pgvector & Redis
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql postgresql-16-pgvector redis-server
+          sudo systemctl start postgresql redis-server
+          sudo -u postgres psql -c "CREATE USER vigil WITH SUPERUSER PASSWORD 'vigil_ci_pass';"
+          sudo -u postgres psql -c "CREATE DATABASE vigil OWNER vigil;"
 
       - uses: actions/setup-node@v4
         with:
@@ -129,7 +108,7 @@ jobs:
 
   frontend-build:
     name: React Frontend Vite Build & Compose Validation
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
