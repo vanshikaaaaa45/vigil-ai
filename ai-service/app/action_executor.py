@@ -30,6 +30,7 @@ class ActionExecutor:
         user_id: str,
         investigation_id: str,
         proposed_action: dict[str, Any],
+        execution_key: Optional[str] = None,
     ) -> dict[str, Any]:
         """Dispatch an approved remediation action and return an audit record."""
         action_type = str(proposed_action.get("action_type") or "escalate_incident_report")
@@ -45,15 +46,6 @@ class ActionExecutor:
                 "details": result,
             }
 
-        if action_type == "escalate_incident_report":
-            return {
-                "executed": True,
-                "mode": "local_audit",
-                "action_type": action_type,
-                "executed_at": executed_at,
-                "message": f"Incident report escalated for {proposed_action.get('target_label', 'service')}.",
-            }
-
         url = f"{self._settings.vigil_backend_url.rstrip('/')}/api/ai/internal/execute-action"
         headers = {
             "Content-Type": "application/json",
@@ -62,6 +54,7 @@ class ActionExecutor:
         body = {
             "user_id": user_id,
             "investigation_id": investigation_id,
+            "execution_key": execution_key,
             "action_type": action_type,
             "target_id": proposed_action.get("target_id", ""),
             "target_label": proposed_action.get("target_label", ""),

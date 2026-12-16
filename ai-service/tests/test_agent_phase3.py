@@ -53,6 +53,8 @@ class MemoryStore:
             "timeline": [],
             "similar_incidents": [],
             "proposed_action": None,
+            "mode": kwargs.get("mode", "pipeline"),
+            "agent_trace": [],
             "human_decision": None,
             "human_comment": None,
             "decided_by": None,
@@ -80,9 +82,34 @@ class MemoryStore:
                 "timeline": kwargs["timeline"],
                 "similar_incidents": kwargs["similar_incidents"],
                 "proposed_action": kwargs["proposed_action"],
+                "agent_trace": kwargs.get("agent_trace", []),
             }
         )
         return dict(row)
+
+    def claim_investigation_for_resolution(
+        self,
+        *,
+        investigation_id: str,
+        user_id: str,
+        decision: str,
+        human_comment: str,
+        decided_by,
+        execution_key,
+    ):
+        row = self.rows.get(investigation_id)
+        if not row or row["user_id"] != user_id:
+            return ("not_found", None)
+        if row["status"] != "awaiting_approval":
+            return ("conflict", dict(row))
+        row["status"] = "approved" if decision == "approved" else "rejected"
+        row["human_decision"] = decision
+        row["human_comment"] = human_comment
+        row["decided_by"] = decided_by
+        row["decided_at"] = datetime.now(timezone.utc).isoformat()
+        if decision == "approved" and not row.get("execution_key"):
+            row["execution_key"] = execution_key
+        return ("claimed", dict(row))
 
     def record_human_resolution(self, **kwargs):
         row = self.rows.get(kwargs["investigation_id"])
@@ -277,7 +304,7 @@ async def test_langgraph_cross_pillar_correlation_and_hitl_approve():
     assert snap.next == ("execute_action",)
 
     # Approve remediation
-    resolved = await runner.resolve_investigation(
+    outcome, resolved = await runner.resolve_investigation(
         investigation_id=started["id"],
         req=ApprovalRequest(
             user_id="tenant-1",
@@ -286,6 +313,7 @@ async def test_langgraph_cross_pillar_correlation_and_hitl_approve():
         ),
     )
 
+    assert outcome == "claimed"
     assert resolved is not None
     assert resolved["status"] == "completed"
     assert resolved["human_decision"] == "approved"
@@ -326,10 +354,11 @@ async def test_hitl_rejection_skips_remediation_and_memory():
     assert started["status"] == "awaiting_approval"
     assert "Synthetic LLM diagnosis" in started["root_cause"]
 
-    rejected = await runner.resolve_investigation(
+    outcome, rejected = await runner.resolve_investigation(
         investigation_id=started["id"],
         req=ApprovalRequest(user_id="tenant-1", decision="rejected", comment="Ongoing maintenance"),
     )
+    assert outcome == "claimed"
     assert rejected is not None
     assert rejected["status"] == "rejected"
     assert rejected["action_result"]["executed"] is False
@@ -398,9 +427,11 @@ def test_fastapi_investigate_and_approve_endpoints_with_tenant_isolation(monkeyp
     runner = _build_test_runner(executed)
     monkeypatch.setattr(main_module, "get_runner", lambda: runner)
 
+    headers = {"x-internal-secret": Settings().internal_service_secret}
     client = TestClient(main_module.app)
     resp = client.post(
         "/investigate",
+        headers=headers,
         json={
             "user_id": "tenant-A",
             "trigger_type": "simulated",
@@ -413,15 +444,16 @@ def test_fastapi_investigate_and_approve_endpoints_with_tenant_isolation(monkeyp
     assert inv["status"] == "awaiting_approval"
 
     # Tenant B cannot read Tenant A's investigation
-    cross_tenant = client.get(f"/investigations/{inv['id']}", params={"user_id": "tenant-B"})
+    cross_tenant = client.get(f"/investigations/{inv['id']}", headers=headers, params={"user_id": "tenant-B"})
     assert cross_tenant.status_code == 404
 
-    list_resp = client.get("/investigations", params={"user_id": "tenant-A"})
+    list_resp = client.get("/investigations", headers=headers, params={"user_id": "tenant-A"})
     assert list_resp.status_code == 200
     assert list_resp.json()["count"] == 1
 
     approve_resp = client.post(
         f"/investigations/{inv['id']}/approve",
+        headers=headers,
         json={"user_id": "tenant-A", "decision": "approved", "comment": "Proceed"},
     )
     assert approve_resp.status_code == 200

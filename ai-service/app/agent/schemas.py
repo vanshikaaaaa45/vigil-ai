@@ -49,6 +49,9 @@ class RCADiagnosis(BaseModel):
     proposed_action: ProposedAction
 
 
+InvestigationMode = Literal["pipeline", "agent"]
+
+
 class InvestigateRequest(BaseModel):
     user_id: str = Field(..., min_length=1)
     trigger_type: TriggerType = "manual"
@@ -57,6 +60,7 @@ class InvestigateRequest(BaseModel):
     title: str = Field(..., min_length=3, max_length=500)
     symptom: str = Field(default="", max_length=2000)
     window_minutes: int = Field(default=60, ge=5, le=1440)
+    mode: InvestigationMode = "pipeline"
 
 
 class ApprovalRequest(BaseModel):
@@ -93,6 +97,10 @@ class InvestigationState(TypedDict, total=False):
     llm_used: bool
 
     # Human-in-the-loop pause/resume
+    mode: str
+    agent_trace: list[dict[str, Any]]
+    _agent_diagnosis: Optional[dict[str, Any]]
+    execution_key: Optional[str]
     status: str
     human_decision: Optional[str]
     human_comment: str

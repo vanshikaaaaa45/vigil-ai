@@ -54,6 +54,7 @@ class InvestigationRunner:
         action_executor: Optional[ActionExecutor] = None,
         settings: Optional[Settings] = None,
         llm_fn: Optional[Callable[..., Any]] = None,
+        agent_llm_fn: Optional[Callable[..., Any]] = None,
     ) -> None:
         self.settings = settings or get_settings()
         self.mcp_client = mcp_client or get_mcp_client()
@@ -65,6 +66,7 @@ class InvestigationRunner:
             action_executor=self.action_executor,
             settings=self.settings,
             llm_fn=llm_fn,
+            agent_llm_fn=agent_llm_fn,
         )
         self.graph = build_investigation_graph(self.deps)
 
@@ -78,6 +80,7 @@ class InvestigationRunner:
             title=req.title,
             service_name=req.service_name,
             trigger_ref_id=req.trigger_ref_id,
+            mode=req.mode,
         )
         investigation_id = str(record["id"])
         config = {"configurable": {"thread_id": thread_id}}
@@ -92,6 +95,8 @@ class InvestigationRunner:
             "title": req.title,
             "symptom": req.symptom,
             "window_minutes": req.window_minutes,
+            "mode": req.mode,
+            "agent_trace": [],
             "mcp_tool_calls": [],
             "timeline": [],
             "similar_incidents": [],
@@ -115,13 +120,19 @@ class InvestigationRunner:
         *,
         investigation_id: str,
         req: ApprovalRequest,
-    ) -> Optional[dict[str, Any]]:
-        """Resume paused LangGraph thread after human approve/reject decision."""
-        existing = self.store.get_investigation(investigation_id=investigation_id, user_id=req.user_id)
-        if not existing:
-            return None
-        if existing.get("status") != "awaiting_approval":
-            return existing
+    ) -> tuple[str, Optional[dict[str, Any]]]:
+        """Atomically claim and resume paused LangGraph thread after human approve/reject."""
+        execution_key = f"exec-{uuid.uuid4().hex}" if req.decision == "approved" else None
+        outcome, existing = self.store.claim_investigation_for_resolution(
+            investigation_id=investigation_id,
+            user_id=req.user_id,
+            decision=req.decision,
+            human_comment=req.comment,
+            decided_by=req.decided_by or req.user_id,
+            execution_key=execution_key,
+        )
+        if outcome != "claimed" or not existing:
+            return (outcome, existing)
 
         thread_id = existing["thread_id"]
         config = {"configurable": {"thread_id": thread_id}}
@@ -131,13 +142,16 @@ class InvestigationRunner:
             "human_decision": req.decision,
             "human_comment": req.comment,
             "decided_by": req.decided_by or req.user_id,
+            "execution_key": existing.get("execution_key") or execution_key,
         }
 
         if snapshot and snapshot.next:
             self.graph.update_state(config, human_patch)
             await self.graph.ainvoke(None, config=config)
         else:
-            # Fallback if process restarted and in-memory checkpointer lost this thread_id
+            # Intended durable restart behavior: rebuild execution state directly from
+            # PostgreSQL `ai_investigations` row (already atomically claimed above) when
+            # the in-memory LangGraph checkpointer has been cleared across a process restart.
             nodes = create_agent_nodes(self.deps)
             rehydrated: InvestigationState = {
                 "investigation_id": str(existing["id"]),
@@ -153,13 +167,15 @@ class InvestigationRunner:
                 "similar_incidents": existing.get("similar_incidents") or [],
                 "proposed_action": existing.get("proposed_action") or {},
                 "timeline": existing.get("timeline") or [],
+                "mode": existing.get("mode", "pipeline"),
+                "agent_trace": existing.get("agent_trace") or [],
                 **human_patch,
             }
             step1 = await nodes["execute_action"](rehydrated)
             rehydrated.update(step1)
             await nodes["finalize_postmortem"](rehydrated)
 
-        return self.store.get_investigation(investigation_id=investigation_id, user_id=req.user_id)
+        return ("claimed", self.store.get_investigation(investigation_id=investigation_id, user_id=req.user_id))
 
 
 _runner: Optional[InvestigationRunner] = None

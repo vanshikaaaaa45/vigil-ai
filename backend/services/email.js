@@ -161,6 +161,27 @@ const sendDiscord = async (webhookUrl, rule, count) => {
   }
 };
 
+const sendIncidentEscalation = async (user, { investigationId, serviceName, targetLabel, rootCause = '' }) => {
+  if (!process.env.SMTP_HOST || !user?.email) {
+    return { sent: false, reason: 'smtp_or_email_unconfigured' };
+  }
+  const appUrl = (process.env.FRONTEND_URL || 'http://localhost:5173').replace(/\/$/, '');
+  const info = await transport.sendMail({
+    from: process.env.EMAIL_FROM || 'VIGIL <noreply@vigil-ai.local>',
+    to: user.email,
+    subject: `🚨 Escalated Incident: ${targetLabel || serviceName || investigationId}`,
+    html: wrap(`
+      <h2>Incident Escalated by Human Operator</h2>
+      <p><strong>Service:</strong> ${serviceName || 'unknown'}</p>
+      <p><strong>Target:</strong> ${targetLabel || 'N/A'}</p>
+      <code>Investigation ID: ${investigationId || 'N/A'}
+${rootCause ? `Root Cause: ${String(rootCause).slice(0, 400)}\n` : ''}Time: ${new Date().toUTCString()}</code>
+      <a class="btn" href="${appUrl}/investigate">Open AI War Room →</a>
+    `),
+  });
+  return { sent: true, messageId: info?.messageId || null };
+};
+
 module.exports = {
   sendVerification,
   sendMonitorSlow,
@@ -168,6 +189,7 @@ module.exports = {
   sendMonitorDown,
   sendMonitorUp,
   sendAlertRuleFired,
+  sendIncidentEscalation,
   sendSlack,
   sendDiscord,   // ← Phase 3 NEW
 };

@@ -35,6 +35,7 @@ class InvestigationStore:
         service_name: Optional[str] = None,
         trigger_ref_id: Optional[str] = None,
         severity: str = "high",
+        mode: str = "pipeline",
     ) -> dict[str, Any]:
         ref_uuid = _valid_uuid_or_none(trigger_ref_id)
         with self._conn_factory() as conn:
@@ -43,12 +44,12 @@ class InvestigationStore:
                     """
                     INSERT INTO ai_investigations (
                         user_id, thread_id, trigger_type, trigger_ref_id,
-                        service_name, title, severity, status
+                        service_name, title, severity, status, mode
                     )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, 'investigating')
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, 'investigating', %s)
                     RETURNING *
                     """,
-                    (user_id, thread_id, trigger_type, ref_uuid, service_name, title, severity),
+                    (user_id, thread_id, trigger_type, ref_uuid, service_name, title, severity, mode),
                 )
                 row = cur.fetchone()
             conn.commit()
@@ -70,6 +71,7 @@ class InvestigationStore:
         timeline: list[dict[str, Any]],
         similar_incidents: list[dict[str, Any]],
         proposed_action: Optional[dict[str, Any]],
+        agent_trace: Optional[list[dict[str, Any]]] = None,
     ) -> Optional[dict[str, Any]]:
         with self._conn_factory() as conn:
             with conn.cursor() as cur:
@@ -86,7 +88,8 @@ class InvestigationStore:
                         mcp_tool_calls = %s::jsonb,
                         timeline = %s::jsonb,
                         similar_incidents = %s::jsonb,
-                        proposed_action = %s::jsonb
+                        proposed_action = %s::jsonb,
+                        agent_trace = %s::jsonb
                     WHERE id = %s AND user_id = %s
                     RETURNING *
                     """,
@@ -102,6 +105,7 @@ class InvestigationStore:
                         json.dumps(_json_safe(timeline)),
                         json.dumps(_json_safe(similar_incidents)),
                         json.dumps(_json_safe(proposed_action)) if proposed_action is not None else None,
+                        json.dumps(_json_safe(agent_trace or [])),
                         investigation_id,
                         user_id,
                     ),
@@ -109,6 +113,66 @@ class InvestigationStore:
                 row = cur.fetchone()
             conn.commit()
         return _json_safe(dict(row)) if row else None
+
+    def claim_investigation_for_resolution(
+        self,
+        *,
+        investigation_id: str,
+        user_id: str,
+        decision: str,
+        human_comment: str,
+        decided_by: Optional[str],
+        execution_key: Optional[str],
+    ) -> tuple[str, Optional[dict[str, Any]]]:
+        """Atomically claim an `awaiting_approval` investigation for execution or rejection.
+
+        Returns ("claimed", row), ("conflict", existing_row), or ("not_found", None).
+        """
+        decided_uuid = _valid_uuid_or_none(decided_by) or _valid_uuid_or_none(user_id)
+        target_status = "approved" if decision == "approved" else "rejected"
+        exec_key = execution_key if decision == "approved" else None
+        with self._conn_factory() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE ai_investigations
+                    SET status = %s,
+                        human_decision = %s,
+                        human_comment = %s,
+                        decided_by = %s,
+                        decided_at = NOW(),
+                        execution_key = COALESCE(execution_key, %s)
+                    WHERE id = %s AND user_id = %s AND status = 'awaiting_approval'
+                    RETURNING *
+                    """,
+                    (
+                        target_status,
+                        decision,
+                        human_comment,
+                        decided_uuid,
+                        exec_key,
+                        investigation_id,
+                        user_id,
+                    ),
+                )
+                row = cur.fetchone()
+                if row:
+                    conn.commit()
+                    return ("claimed", _json_safe(dict(row)))
+
+                cur.execute(
+                    """
+                    SELECT *
+                    FROM ai_investigations
+                    WHERE id = %s AND user_id = %s
+                    """,
+                    (investigation_id, user_id),
+                )
+                existing = cur.fetchone()
+            conn.commit()
+        if not existing:
+            return ("not_found", None)
+        return ("conflict", _json_safe(dict(existing)))
 
     def record_human_resolution(
         self,

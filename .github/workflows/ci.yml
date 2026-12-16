@@ -8,8 +8,22 @@ on:
 
 jobs:
   ai-service-tests:
-    name: Python AI Service (Pytest & MCP)
+    name: Python AI Service (Pytest + Real pgvector Postgres)
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: vigil
+          POSTGRES_PASSWORD: vigil_ci_pass
+          POSTGRES_DB: vigil
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U vigil -d vigil"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     defaults:
       run:
         working-directory: ai-service
@@ -27,12 +41,42 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Run Phase 1-3 LangGraph & MCP tests
+      - name: Run AI service & real PostgreSQL concurrency tests
+        env:
+          TEST_DATABASE_URL: postgresql://vigil:vigil_ci_pass@localhost:5432/vigil
+          INTERNAL_SERVICE_SECRET: ci-internal-secret
         run: python -m pytest -v tests/
 
+      - name: Run Python SDK tests
+        working-directory: vigil-sdk-py
+        run: python -m pytest -v test_vigil_client.py
+
   backend-checks:
-    name: Node.js Backend Syntax Check
+    name: Node.js Backend (Tests + Real Postgres & Redis)
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: vigil
+          POSTGRES_PASSWORD: vigil_ci_pass
+          POSTGRES_DB: vigil
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U vigil -d vigil"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
     defaults:
       run:
         working-directory: backend
@@ -48,7 +92,12 @@ jobs:
       - name: Install backend dependencies
         run: npm ci
 
-      - name: Verify backend JS modules
+      - name: Run migrations against real Postgres
+        env:
+          DATABASE_URL: postgresql://vigil:vigil_ci_pass@localhost:5432/vigil
+        run: node migrations/run.js
+
+      - name: Verify backend JS syntax
         run: |
           node --check server.js
           node --check routes/index.js
@@ -58,18 +107,29 @@ jobs:
           node --check controllers/monitors.js
           node --check workers/ping.js
           node --check services/aiClient.js
+          node --check services/aiTriggerGuard.js
+          node --check services/demoOutage.js
           node --check utils/ssrfGuard.js
           node --check migrations/run.js
 
-      - name: Run Node security unit tests
-        run: node --test tests/ssrfGuard.test.js
+      - name: Run Node security & real-service integration tests
+        env:
+          TEST_DATABASE_URL: postgresql://vigil:vigil_ci_pass@localhost:5432/vigil
+          TEST_REDIS_URL: redis://localhost:6379
+          DATABASE_URL: postgresql://vigil:vigil_ci_pass@localhost:5432/vigil
+          REDIS_URL: redis://localhost:6379
+          INTERNAL_SERVICE_SECRET: ci-internal-secret
+        run: node --test tests/*.test.js
+
+      - name: Run Node SDK tests
+        working-directory: vigil-sdk
+        run: |
+          npm ci
+          node --test test/index.test.js
 
   frontend-build:
-    name: React Frontend Vite Build
+    name: React Frontend Vite Build & Compose Validation
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: frontend
     steps:
       - uses: actions/checkout@v4
 
@@ -79,9 +139,13 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
-      - name: Install frontend dependencies
-        run: npm ci
+      - name: Install & build frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
 
-      - name: Build production bundle
-        run: npm run build
-
+      - name: Validate Docker Compose manifests
+        run: |
+          docker compose -f docker-compose.yml config -q
+          POSTGRES_PASSWORD=ci INTERNAL_SERVICE_SECRET=ci JWT_SECRET=ci JWT_REFRESH_SECRET=ci FRONTEND_URL=http://localhost AWS_ECR_REGISTRY=123456789012.dkr.ecr.us-east-1.amazonaws.com docker compose -f docker-compose.prod.yml config -q

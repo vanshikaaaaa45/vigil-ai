@@ -1,9 +1,14 @@
 const axios = require('axios');
 const { query } = require('../config/db');
 const { sendSlack } = require('./email');
+const { checkAndRecordTrigger } = require('./aiTriggerGuard');
 
 const AI_SERVICE_URL = (process.env.AI_SERVICE_URL || 'http://localhost:8001').replace(/\/$/, '');
 const INTERNAL_SECRET = process.env.INTERNAL_SERVICE_SECRET || 'dev-internal-secret-change-me';
+
+function internalHeaders() {
+  return { 'x-internal-secret': INTERNAL_SECRET };
+}
 
 let _io = null;
 
@@ -80,8 +85,26 @@ async function triggerInvestigation({
   title,
   symptom = '',
   windowMinutes = 60,
+  mode = 'pipeline',
 }) {
   try {
+    const guard = await checkAndRecordTrigger({
+      userId,
+      triggerType,
+      triggerRefId,
+      serviceName,
+      title,
+      symptom,
+    });
+    if (!guard.allowed) {
+      return {
+        skipped: true,
+        reason: guard.reason,
+        merged_investigation_id: guard.merged_investigation_id || null,
+        merge_count: guard.merge_count || 0,
+      };
+    }
+
     const { data } = await axios.post(
       `${AI_SERVICE_URL}/investigate`,
       {
@@ -92,8 +115,9 @@ async function triggerInvestigation({
         title,
         symptom,
         window_minutes: windowMinutes,
+        mode,
       },
-      { timeout: 25_000 }
+      { headers: internalHeaders(), timeout: 25_000 }
     );
     emitInvestigationEvent(userId, data);
     notifyHitlChannels(userId, data).catch(() => {});
@@ -107,13 +131,18 @@ async function triggerInvestigation({
 async function listInvestigations(userId, status = '', limit = 25) {
   const params = { user_id: String(userId), limit };
   if (status) params.status = status;
-  const { data } = await axios.get(`${AI_SERVICE_URL}/investigations`, { params, timeout: 10_000 });
+  const { data } = await axios.get(`${AI_SERVICE_URL}/investigations`, {
+    params,
+    headers: internalHeaders(),
+    timeout: 10_000,
+  });
   return data;
 }
 
 async function getInvestigation(userId, investigationId) {
   const { data } = await axios.get(`${AI_SERVICE_URL}/investigations/${investigationId}`, {
     params: { user_id: String(userId) },
+    headers: internalHeaders(),
     timeout: 10_000,
   });
   return data;
@@ -128,7 +157,7 @@ async function approveInvestigation(userId, investigationId, { decision, comment
       comment,
       decided_by: decidedBy ? String(decidedBy) : String(userId),
     },
-    { timeout: 25_000 }
+    { headers: internalHeaders(), timeout: 25_000 }
   );
   emitInvestigationEvent(userId, data);
   return data;
@@ -137,7 +166,7 @@ async function approveInvestigation(userId, investigationId, { decision, comment
 async function getAiStatusAndTools() {
   const [healthRes, toolsRes] = await Promise.all([
     axios.get(`${AI_SERVICE_URL}/health`, { timeout: 4_000 }),
-    axios.get(`${AI_SERVICE_URL}/mcp/tools`, { timeout: 6_000 }),
+    axios.get(`${AI_SERVICE_URL}/mcp/tools`, { headers: internalHeaders(), timeout: 6_000 }),
   ]);
   return {
     health: healthRes.data,

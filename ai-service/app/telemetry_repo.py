@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import os
 import re
 from datetime import datetime
 from typing import Any, Callable, Optional
@@ -12,14 +13,11 @@ from uuid import UUID
 from app.db import get_db_conn
 
 _TOKEN_RE = re.compile(r"[a-z0-9_]+")
+_MINILM_MODEL: Any = None
 
 
-def embed_text(text: str, dims: int = 384) -> list[float]:
-    """Build a deterministic L2-normalized hashed n-gram embedding vector.
-
-    Avoids loading multi-hundred-MB ML weights inside the microservice while
-    supporting pgvector cosine distance searches out of the box.
-    """
+def _embed_hash(text: str, dims: int = 384) -> list[float]:
+    """Deterministic L2-normalized lexical n-gram hashing (not a trained neural model)."""
     vec = [0.0] * dims
     cleaned = (text or "").strip().lower()
     if not cleaned:
@@ -48,6 +46,36 @@ def embed_text(text: str, dims: int = 384) -> list[float]:
         vec[0] = 1.0
         return vec
     return [round(v / norm, 6) for v in vec]
+
+
+def _embed_minilm(text: str, dims: int = 384) -> list[float]:
+    """Optional sentence-transformers all-MiniLM-L6-v2 backend (384-dim)."""
+    global _MINILM_MODEL
+    if _MINILM_MODEL is None:
+        try:
+            from sentence_transformers import SentenceTransformer  # type: ignore
+        except ImportError as exc:
+            raise RuntimeError(
+                "EMBEDDING_BACKEND=minilm requires sentence-transformers to be installed"
+            ) from exc
+        _MINILM_MODEL = SentenceTransformer("all-MiniLM-L6-v2")
+    vec = _MINILM_MODEL.encode(text or "", normalize_embeddings=True).tolist()
+    if len(vec) != dims:
+        raise ValueError(f"Expected {dims}-dim embedding, got {len(vec)}")
+    return [round(float(v), 6) for v in vec]
+
+
+def embed_text(text: str, dims: int = 384, backend: Optional[str] = None) -> list[float]:
+    """Build a 384-dim L2-normalized embedding vector.
+
+    Controlled by EMBEDDING_BACKEND=hash|minilm (default: hash, lexical n-gram hashing).
+    """
+    selected = (backend or os.getenv("EMBEDDING_BACKEND", "hash")).strip().lower()
+    if selected == "minilm":
+        return _embed_minilm(text, dims=dims)
+    if selected != "hash":
+        raise ValueError(f"Unsupported EMBEDDING_BACKEND={selected!r}; expected 'hash' or 'minilm'")
+    return _embed_hash(text, dims=dims)
 
 
 def format_pgvector(vec: list[float]) -> str:

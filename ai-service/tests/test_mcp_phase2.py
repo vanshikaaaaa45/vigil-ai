@@ -9,6 +9,7 @@ from uuid import UUID
 
 from fastapi.testclient import TestClient
 
+from app.config import get_settings
 from app.main import app
 from app.mcp_client import VigilMCPClient
 from app.mcp_servers.vigil_mcp import build_vigil_mcp_server
@@ -65,7 +66,7 @@ def _cosine(a: list[float], b: list[float]) -> float:
     return dot / (na * nb)
 
 
-def test_embed_text_is_normalized_and_semantically_consistent():
+def test_embed_text_is_normalized_and_lexically_consistent():
     v1 = embed_text("payments-api PostgreSQL connection pool exhausted 503 timeout")
     v2 = embed_text("payments-api db connection pool exhausted timeout 503 error")
     v3 = embed_text("marketing static image banner resized successfully")
@@ -191,7 +192,7 @@ def test_mcp_stdio_transport_tool_discovery():
 
 def test_fastapi_mcp_tools_endpoint():
     client = TestClient(app)
-    resp = client.get("/mcp/tools")
+    resp = client.get("/mcp/tools", headers={"x-internal-secret": get_settings().internal_service_secret})
     assert resp.status_code == 200
     body = resp.json()
     assert body["count"] == 6
