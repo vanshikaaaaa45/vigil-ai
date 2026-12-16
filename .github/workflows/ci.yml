@@ -102,9 +102,7 @@ jobs:
 
       - name: Run Node SDK tests
         working-directory: vigil-sdk
-        run: |
-          npm ci
-          node --test test/index.test.js
+        run: NODE_PATH=../backend/node_modules node --test test/index.test.js
 
   frontend-build:
     name: React Frontend Vite Build & Compose Validation
