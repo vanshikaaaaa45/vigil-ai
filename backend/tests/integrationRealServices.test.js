@@ -114,7 +114,8 @@ test('real Postgres & Redis: trigger storm dedupe, ownership check, and demo gat
       };
     };
 
-    const resCrossTenant = mockRes();
+    // 2) Missing investigation_id rejected with 400
+    const resMissingInv = mockRes();
     await aiCtrl.executeInternalAction(
       {
         headers: { 'x-internal-secret': process.env.INTERNAL_SERVICE_SECRET },
@@ -125,9 +126,9 @@ test('real Postgres & Redis: trigger storm dedupe, ownership check, and demo gat
           payload: { monitor_id: monB },
         },
       },
-      resCrossTenant
+      resMissingInv
     );
-    assert.equal(resCrossTenant._out.statusCode, 404);
+    assert.equal(resMissingInv._out.statusCode, 400);
 
     // 3) Verify demo outage simulator is disabled when ENABLE_DEMO !== 'true'
     const prevDemo = process.env.ENABLE_DEMO;
@@ -137,7 +138,83 @@ test('real Postgres & Redis: trigger storm dedupe, ownership check, and demo gat
     assert.equal(resDemo._out.statusCode, 404);
     if (prevDemo === undefined) delete process.env.ENABLE_DEMO;
     else process.env.ENABLE_DEMO = prevDemo;
+
+    // 4) Callback security: reject unknown investigation, wrong owner, unapproved, altered action/target, and duplicate callback
+    const secret = process.env.INTERNAL_SERVICE_SECRET;
+    const invPending = crypto.randomUUID();
+    const invApproved = crypto.randomUUID();
+    const monA = crypto.randomUUID();
+    await pool.query(
+      'INSERT INTO monitors (id, user_id, name, url) VALUES ($1, $2, $3, $4)',
+      [monA, userA, 'User A Monitor', 'https://example.com/a']
+    );
+    await pool.query(
+      `INSERT INTO ai_investigations (id, user_id, thread_id, trigger_type, service_name, title, status, proposed_action)
+       VALUES ($1, $2, $3, 'watch_down', 'svc-a', 'Pending inv', 'awaiting_approval', $4::jsonb)`,
+      [
+        invPending,
+        userA,
+        `thr-${invPending.slice(0, 8)}`,
+        JSON.stringify({ action_type: 'create_maintenance_window', target_id: monA, payload: { monitor_id: monA } }),
+      ]
+    );
+    await pool.query(
+      `INSERT INTO ai_investigations (id, user_id, thread_id, trigger_type, service_name, title, status, execution_key, proposed_action)
+       VALUES ($1, $2, $3, 'watch_down', 'svc-a', 'Approved inv', 'approved', 'exec-key-1', $4::jsonb)`,
+      [
+        invApproved,
+        userA,
+        `thr-${invApproved.slice(0, 8)}`,
+        JSON.stringify({ action_type: 'create_maintenance_window', target_id: monA, payload: { monitor_id: monA } }),
+      ]
+    );
+
+    const callCb = async (body) => {
+      const r = mockRes();
+      await aiCtrl.executeInternalAction({ headers: { 'x-internal-secret': secret }, body }, r);
+      return r._out;
+    };
+
+    // Unknown investigation -> 404
+    assert.equal((await callCb({ user_id: userA, investigation_id: crypto.randomUUID(), action_type: 'create_maintenance_window', target_id: monA })).statusCode, 404);
+    // Wrong owner -> 403
+    assert.equal((await callCb({ user_id: userB, investigation_id: invApproved, action_type: 'create_maintenance_window', target_id: monA })).statusCode, 403);
+    // Unapproved -> 409
+    assert.equal((await callCb({ user_id: userA, investigation_id: invPending, action_type: 'create_maintenance_window', target_id: monA })).statusCode, 409);
+    // Altered action_type -> 409
+    assert.equal((await callCb({ user_id: userA, investigation_id: invApproved, action_type: 'trigger_monitor_check', target_id: monA })).statusCode, 409);
+    // Altered target_id -> 409
+    assert.equal((await callCb({ user_id: userA, investigation_id: invApproved, action_type: 'create_maintenance_window', target_id: monB })).statusCode, 409);
+
+    // Valid execution -> 200, then repeat -> 409
+    const firstExec = await callCb({
+      user_id: userA,
+      investigation_id: invApproved,
+      execution_key: 'exec-key-1',
+      action_type: 'create_maintenance_window',
+      target_id: monA,
+      payload: { monitor_id: monA, duration_minutes: 15 },
+    });
+    assert.equal(firstExec.statusCode, 200);
+    const repeatExec = await callCb({
+      user_id: userA,
+      investigation_id: invApproved,
+      execution_key: 'exec-key-1',
+      action_type: 'create_maintenance_window',
+      target_id: monA,
+      payload: { monitor_id: monA, duration_minutes: 15 },
+    });
+    assert.equal(repeatExec.statusCode, 409);
+
+    // 5) Monitor chart IDOR check: User A cannot read User B's monitor chart
+    const monitorsCtrl = require('../controllers/monitors');
+    const chartRes = mockRes();
+    await monitorsCtrl.chartData({ user: { id: userA }, params: { id: monB } }, chartRes);
+    assert.equal(chartRes._out.statusCode, 404);
   } finally {
+    await require('../workers/ping').closePingWorker().catch(() => {});
+    await require('../config/db').pool.end().catch(() => {});
+    require('../config/redis').redis.disconnect();
     await pool.end().catch(() => {});
     redis.disconnect();
   }

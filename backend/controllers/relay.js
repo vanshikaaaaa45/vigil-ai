@@ -225,8 +225,13 @@ async function deliver(event, listener, attempt) {
     .digest('hex');
 
   try {
-    const resp = await axios.post(listener.url, event.payload, {
+    const { assertSafeOutboundUrl } = require('../utils/ssrfGuard');
+    const safeUrl = await assertSafeOutboundUrl(listener.url);
+    const resp = await axios.post(safeUrl, event.payload, {
       timeout: 10_000,
+      maxRedirects: 0,
+      maxContentLength: 1024 * 1024,
+      maxBodyLength: 1024 * 1024,
       headers: {
         'Content-Type':      'application/json',
         'X-Vigil-Event':     event.event_type,

@@ -83,6 +83,10 @@ class MemoryStore:
                 "similar_incidents": kwargs["similar_incidents"],
                 "proposed_action": kwargs["proposed_action"],
                 "agent_trace": kwargs.get("agent_trace", []),
+                "diagnosis_mode": kwargs.get("diagnosis_mode", "pipeline_heuristic"),
+                "fallback_reason": kwargs.get("fallback_reason"),
+                "incomplete": kwargs.get("incomplete", False),
+                "budget_exhausted": kwargs.get("budget_exhausted", False),
             }
         )
         return dict(row)

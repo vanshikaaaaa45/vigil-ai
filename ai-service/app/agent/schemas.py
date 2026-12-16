@@ -47,6 +47,9 @@ class RCADiagnosis(BaseModel):
     service_name: Optional[str] = Field(default=None, description="Primary faulty service or monitor name")
     blast_radius: list[BlastRadiusItem] = Field(default_factory=list)
     proposed_action: ProposedAction
+    observed_facts: list[str] = Field(default_factory=list)
+    unknowns: list[str] = Field(default_factory=list)
+    next_steps: list[str] = Field(default_factory=list)
 
 
 InvestigationMode = Literal["pipeline", "agent"]
@@ -95,6 +98,10 @@ class InvestigationState(TypedDict, total=False):
     blast_radius: list[dict[str, Any]]
     proposed_action: dict[str, Any]
     llm_used: bool
+    diagnosis_mode: str
+    fallback_reason: Optional[str]
+    incomplete: bool
+    budget_exhausted: bool
 
     # Human-in-the-loop pause/resume
     mode: str

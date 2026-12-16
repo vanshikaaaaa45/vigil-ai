@@ -132,12 +132,16 @@ test('executeInternalAction rejects missing/wrong secret, unknown action_type, a
   await aiCtrl.executeInternalAction(
     {
       headers: { 'x-internal-secret': INTERNAL_SECRET },
-      body: { user_id: '11111111-1111-1111-1111-111111111111', action_type: 'drop_all_tables' },
+      body: {
+        user_id: '11111111-1111-1111-1111-111111111111',
+        investigation_id: '22222222-2222-2222-2222-222222222222',
+        action_type: 'drop_all_tables',
+      },
     },
     r3
   );
   assert.equal(r3._out.statusCode, 400);
-  assert.match(r3._out.body.error, /Disallowed action_type/);
+  assert.match(r3._out.body.error, /Disallowed or missing action_type/);
 
   const r4 = mockRes();
   await aiCtrl.executeInternalAction(

@@ -316,6 +316,8 @@ def create_agent_nodes(deps: AgentDeps) -> dict[str, Callable[..., Awaitable[dic
                 similar_incidents,
                 agent_diag,
                 llm_used,
+                budget_exhausted,
+                fallback_reason,
             ) = await run_agent_investigation(
                 state=state,
                 mcp_client=deps.mcp_client,
@@ -328,7 +330,11 @@ def create_agent_nodes(deps: AgentDeps) -> dict[str, Callable[..., Awaitable[dic
                 {
                     "step": "agent_loop",
                     "at": _now_iso(),
-                    "detail": f"Agent mode executed {len(agent_trace)} trace step(s) within max_steps={deps.settings.agent_max_steps}.",
+                    "detail": (
+                        f"Agent mode executed {len(agent_trace)} trace step(s) within max_steps={deps.settings.agent_max_steps}"
+                        + (" (budget_exhausted)" if budget_exhausted else "")
+                        + "."
+                    ),
                 }
             )
             patch: dict[str, Any] = {
@@ -337,6 +343,8 @@ def create_agent_nodes(deps: AgentDeps) -> dict[str, Callable[..., Awaitable[dic
                 "agent_trace": agent_trace,
                 "similar_incidents": similar_incidents,
                 "llm_used": llm_used,
+                "budget_exhausted": budget_exhausted,
+                "fallback_reason": fallback_reason,
                 "timeline": timeline,
             }
             if agent_diag is not None:
@@ -435,24 +443,38 @@ def create_agent_nodes(deps: AgentDeps) -> dict[str, Callable[..., Awaitable[dic
     async def synthesize_rca_node(state: InvestigationState) -> dict[str, Any]:
         evidence = state.get("evidence", {})
         llm_used = bool(state.get("llm_used", False))
+        budget_exhausted = bool(state.get("budget_exhausted", False))
+        fallback_reason: Optional[str] = state.get("fallback_reason")
+        mode_name = state.get("mode", "pipeline")
+        diagnosis_mode = "heuristic_fallback"
+        incomplete = False
         diagnosis: RCADiagnosis
 
         precomputed = state.get("_agent_diagnosis")  # type: ignore[typeddict-item]
         if precomputed is not None:
             diagnosis = RCADiagnosis.model_validate(precomputed)
             llm_used = True
+            diagnosis_mode = "agent_llm"
         elif deps.llm_fn is not None:
             diagnosis = await deps.llm_fn(state.get("title", ""), {"state": state, "evidence": evidence})
             llm_used = True
+            diagnosis_mode = "agent_llm" if mode_name == "agent" else "pipeline_llm"
         elif deps.settings.groq_api_key.strip():
             try:
                 diagnosis = await _invoke_groq_rca(deps.settings, state, evidence)
                 llm_used = True
+                diagnosis_mode = "agent_llm" if mode_name == "agent" else "pipeline_llm"
             except Exception as exc:
                 logger.warning("Groq RCA call failed, falling back to deterministic correlation: %s", exc)
+                fallback_reason = fallback_reason or f"groq_rca_error: {exc}"
+                incomplete = True
                 diagnosis = _heuristic_rca(state, evidence)
         else:
+            fallback_reason = fallback_reason or "groq_api_key_unconfigured"
             diagnosis = _heuristic_rca(state, evidence)
+
+        if budget_exhausted:
+            incomplete = True
 
         diagnosis = _sanitize_diagnosis_action(diagnosis, state)
         blast_dicts = [b.model_dump() for b in diagnosis.blast_radius]
@@ -483,6 +505,10 @@ def create_agent_nodes(deps: AgentDeps) -> dict[str, Callable[..., Awaitable[dic
             similar_incidents=list(state.get("similar_incidents") or []),
             proposed_action=proposed_dict,
             agent_trace=list(state.get("agent_trace") or []),
+            diagnosis_mode=diagnosis_mode,
+            fallback_reason=fallback_reason,
+            incomplete=incomplete,
+            budget_exhausted=budget_exhausted,
         )
 
         return {
@@ -493,6 +519,10 @@ def create_agent_nodes(deps: AgentDeps) -> dict[str, Callable[..., Awaitable[dic
             "blast_radius": blast_dicts,
             "proposed_action": proposed_dict,
             "llm_used": llm_used,
+            "diagnosis_mode": diagnosis_mode,
+            "fallback_reason": fallback_reason,
+            "incomplete": incomplete,
+            "budget_exhausted": budget_exhausted,
             "timeline": timeline,
             "status": "awaiting_approval",
         }
@@ -508,7 +538,7 @@ def create_agent_nodes(deps: AgentDeps) -> dict[str, Callable[..., Awaitable[dic
                 proposed_action=state.get("proposed_action", {}),
                 execution_key=state.get("execution_key"),
             )
-            status_next = "completed"
+            status_next = "completed" if action_result.get("executed") else "execution_failed"
             detail = f"Human approved remediation: {action_result.get('action_type')} (executed={action_result.get('executed')})."
         else:
             action_result = {
@@ -528,7 +558,11 @@ def create_agent_nodes(deps: AgentDeps) -> dict[str, Callable[..., Awaitable[dic
     async def finalize_postmortem_node(state: InvestigationState) -> dict[str, Any]:
         postmortem = _build_postmortem(state)
         decision = state.get("human_decision") or "rejected"
-        status_final = "completed" if decision == "approved" else "rejected"
+        if decision == "approved":
+            executed_ok = bool((state.get("action_result") or {}).get("executed"))
+            status_final = "completed" if executed_ok else "execution_failed"
+        else:
+            status_final = "rejected"
 
         deps.store.record_human_resolution(
             investigation_id=state["investigation_id"],
@@ -541,8 +575,8 @@ def create_agent_nodes(deps: AgentDeps) -> dict[str, Callable[..., Awaitable[dic
             postmortem_md=postmortem,
         )
 
-        # Save resolved incidents into pgvector episodic memory for future similarity retrieval
-        if decision == "approved":
+        # Save resolved incidents into pgvector episodic memory ONLY when execution succeeded
+        if status_final == "completed":
             proposed = state.get("proposed_action", {})
             resolution_text = (
                 f"{proposed.get('action_type', 'action')}: {proposed.get('target_label', '')} "

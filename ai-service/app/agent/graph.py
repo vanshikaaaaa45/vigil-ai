@@ -177,6 +177,42 @@ class InvestigationRunner:
 
         return ("claimed", self.store.get_investigation(investigation_id=investigation_id, user_id=req.user_id))
 
+    async def recover_interrupted_executions(self, limit: int = 20) -> list[dict[str, Any]]:
+        """Reconcile any approved/executing investigations interrupted by a process crash."""
+        recoverable = self.store.list_recoverable_investigations(limit=limit)
+        recovered: list[dict[str, Any]] = []
+        nodes = create_agent_nodes(self.deps)
+
+        for row in recoverable:
+            rehydrated: InvestigationState = {
+                "investigation_id": str(row["id"]),
+                "thread_id": row["thread_id"],
+                "user_id": str(row["user_id"]),
+                "trigger_type": row.get("trigger_type", "manual"),
+                "service_name": row.get("service_name"),
+                "title": row.get("title", ""),
+                "severity": row.get("severity", "high"),
+                "root_cause": row.get("root_cause", ""),
+                "confidence": float(row.get("confidence", 0.0)),
+                "blast_radius": row.get("blast_radius") or [],
+                "similar_incidents": row.get("similar_incidents") or [],
+                "proposed_action": row.get("proposed_action") or {},
+                "timeline": row.get("timeline") or [],
+                "mode": row.get("mode", "pipeline"),
+                "agent_trace": row.get("agent_trace") or [],
+                "human_decision": row.get("human_decision") or "approved",
+                "human_comment": row.get("human_comment") or "Recovered after process restart",
+                "decided_by": row.get("decided_by") or str(row["user_id"]),
+                "execution_key": row.get("execution_key") or f"exec-{row['id']}",
+            }
+            step1 = await nodes["execute_action"](rehydrated)
+            rehydrated.update(step1)
+            await nodes["finalize_postmortem"](rehydrated)
+            updated = self.store.get_investigation(investigation_id=str(row["id"]), user_id=str(row["user_id"]))
+            if updated:
+                recovered.append(updated)
+        return recovered
+
 
 _runner: Optional[InvestigationRunner] = None
 

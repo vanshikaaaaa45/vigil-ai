@@ -188,6 +188,15 @@ exports.checkNow = async (req, res) => {
 // ── CHART DATA (last 24h response times, grouped by hour) ─────────
 exports.chartData = async (req, res) => {
   try {
+    const ownerId = req.dataUserId || req.user.id;
+    const { rows: owned } = await query(
+      'SELECT id FROM monitors WHERE id=$1 AND user_id=$2 LIMIT 1',
+      [req.params.id, ownerId]
+    );
+    if (!owned[0]) {
+      return res.status(404).json({ error: 'Monitor not found' });
+    }
+
     const { rows } = await query(
       `SELECT
          date_trunc('hour', checked_at) AS hour,

@@ -9,8 +9,11 @@ import { toast } from '../utils/toast';
 const STATUS_STYLE = {
   awaiting_approval: { label: 'AWAITING APPROVAL', cls: 'pill-amber' },
   investigating:     { label: 'INVESTIGATING',     cls: 'pill-blue' },
+  executing:         { label: 'EXECUTING',         cls: 'pill-blue' },
   completed:         { label: 'RESOLVED',          cls: 'pill-green' },
   approved:          { label: 'APPROVED',          cls: 'pill-green' },
+  execution_failed:  { label: 'EXECUTION FAILED',  cls: 'pill-red' },
+  budget_exhausted:  { label: 'BUDGET EXHAUSTED',  cls: 'pill-amber' },
   rejected:          { label: 'REJECTED',          cls: 'pill-red' },
   failed:            { label: 'FAILED',            cls: 'pill-red' },
 };
@@ -475,10 +478,26 @@ export default function Investigate() {
                   {detailTab === 'rca' && (
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
                       <div style={{ background: 'var(--bg3)', border: '1px solid var(--border)', borderRadius: 8, padding: 14 }}>
-                        <div className="label">Verified Root Cause Analysis</div>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6, gap: 8, flexWrap: 'wrap' }}>
+                          <div className="label" style={{ marginBottom: 0 }}>Verified Root Cause Analysis</div>
+                          <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                            <span className="pill pill-cyan">{String(active.mode || 'pipeline').toUpperCase()} MODE</span>
+                            {active.diagnosis_mode && (
+                              <span className={`pill ${active.diagnosis_mode === 'heuristic_fallback' ? 'pill-amber' : 'pill-purple'}`}>
+                                {active.diagnosis_mode}
+                              </span>
+                            )}
+                            {active.incomplete && <span className="pill pill-red">INCOMPLETE</span>}
+                          </div>
+                        </div>
                         <div style={{ fontSize: 13, lineHeight: 1.6, color: 'var(--text)' }}>
                           {active.root_cause || 'Diagnosis pending…'}
                         </div>
+                        {active.fallback_reason && (
+                          <div className="mono" style={{ fontSize: 11, color: 'var(--amber)', marginTop: 8 }}>
+                            Fallback reason: {active.fallback_reason}
+                          </div>
+                        )}
                       </div>
                       <div style={{ background: 'var(--bg3)', border: '1px solid var(--border)', borderRadius: 8, padding: 14 }}>
                         <div className="label">LangGraph Execution Timeline</div>
@@ -496,23 +515,49 @@ export default function Investigate() {
                   )}
 
                   {detailTab === 'mcp' && (
-                    <div style={{ background: 'var(--bg3)', border: '1px solid var(--border)', borderRadius: 8, overflow: 'hidden' }}>
-                      <div className="thead" style={{ gridTemplateColumns: '190px 1fr 90px' }}>
-                        <span>MCP Tool</span>
-                        <span>Arguments (Tenant Scoped)</span>
-                        <span style={{ textAlign: 'right' }}>Latency</span>
-                      </div>
-                      {(active.mcp_tool_calls || []).map((c, idx) => (
-                        <div key={idx} className="trow" style={{ gridTemplateColumns: '190px 1fr 90px' }}>
-                          <span className="mono" style={{ fontSize: 12, color: 'var(--cyan)', fontWeight: 600 }}>{c.tool}</span>
-                          <span className="mono" style={{ fontSize: 11, color: 'var(--text2)', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                            {JSON.stringify(c.arguments || {})}
-                          </span>
-                          <span className="mono" style={{ fontSize: 11, textAlign: 'right', color: 'var(--green)' }}>
-                            {c.latency_ms} ms
-                          </span>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                      {(active.agent_trace || []).length > 0 && (
+                        <div style={{ background: 'var(--bg3)', border: '1px solid var(--border)', borderRadius: 8, overflow: 'hidden' }}>
+                          <div className="thead" style={{ gridTemplateColumns: '60px 170px 1fr 110px 70px' }}>
+                            <span>Step</span>
+                            <span>Agent Tool</span>
+                            <span>Result Summary</span>
+                            <span>Status</span>
+                            <span style={{ textAlign: 'right' }}>Tokens</span>
+                          </div>
+                          {active.agent_trace.map((st, idx) => (
+                            <div key={idx} className="trow" style={{ gridTemplateColumns: '60px 170px 1fr 110px 70px' }}>
+                              <span className="mono" style={{ fontSize: 11 }}>#{st.step}</span>
+                              <span className="mono" style={{ fontSize: 12, color: 'var(--purple)', fontWeight: 600 }}>{st.tool}</span>
+                              <span className="mono" style={{ fontSize: 11, color: 'var(--text2)', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                {st.result_summary}
+                              </span>
+                              <span className="mono" style={{ fontSize: 11, color: st.execution_status === 'rejected' ? 'var(--red)' : 'var(--green)' }}>
+                                {st.execution_status || 'ok'}
+                              </span>
+                              <span className="mono" style={{ fontSize: 11, textAlign: 'right' }}>{st.tokens || 0}</span>
+                            </div>
+                          ))}
                         </div>
-                      ))}
+                      )}
+                      <div style={{ background: 'var(--bg3)', border: '1px solid var(--border)', borderRadius: 8, overflow: 'hidden' }}>
+                        <div className="thead" style={{ gridTemplateColumns: '190px 1fr 90px' }}>
+                          <span>MCP Tool</span>
+                          <span>Arguments (Tenant Scoped)</span>
+                          <span style={{ textAlign: 'right' }}>Latency</span>
+                        </div>
+                        {(active.mcp_tool_calls || []).map((c, idx) => (
+                          <div key={idx} className="trow" style={{ gridTemplateColumns: '190px 1fr 90px' }}>
+                            <span className="mono" style={{ fontSize: 12, color: 'var(--cyan)', fontWeight: 600 }}>{c.tool}</span>
+                            <span className="mono" style={{ fontSize: 11, color: 'var(--text2)', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                              {JSON.stringify(c.arguments || {})}
+                            </span>
+                            <span className="mono" style={{ fontSize: 11, textAlign: 'right', color: 'var(--green)' }}>
+                              {c.latency_ms} ms
+                            </span>
+                          </div>
+                        ))}
+                      </div>
                     </div>
                   )}
 

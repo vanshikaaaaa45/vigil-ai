@@ -1,7 +1,18 @@
 """Central configuration for VIGIL-AI Python service."""
 
+import os
 from functools import lru_cache
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+WEAK_SECRETS = frozenset(
+    {
+        "",
+        "dev-internal-secret-change-me",
+        "secret",
+        "changeme",
+        "replace_with_secret",
+    }
+)
 
 
 class Settings(BaseSettings):
@@ -12,6 +23,7 @@ class Settings(BaseSettings):
     )
 
     port: int = 8001
+    environment: str = os.getenv("ENVIRONMENT") or os.getenv("NODE_ENV") or "development"
     database_url: str = "postgresql://vigil:vigil_dev_pass@localhost:5433/vigil"
     redis_url: str = "redis://localhost:6380"
     vigil_backend_url: str = "http://localhost:5001"
@@ -31,6 +43,17 @@ class Settings(BaseSettings):
 
     # Durable LangGraph Postgres checkpointer (optional)
     enable_langgraph_postgres_checkpointer: bool = False
+
+
+def validate_production_secret(settings: Settings) -> None:
+    """Reject weak or default internal_service_secret in production."""
+    env = (settings.environment or os.getenv("NODE_ENV") or "development").strip().lower()
+    if env == "production":
+        sec = (settings.internal_service_secret or "").strip()
+        if sec in WEAK_SECRETS or len(sec) < 16:
+            raise RuntimeError(
+                "Refusing to start in production with weak or default INTERNAL_SERVICE_SECRET"
+            )
 
 
 @lru_cache

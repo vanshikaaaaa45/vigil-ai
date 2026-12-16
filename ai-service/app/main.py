@@ -4,16 +4,16 @@ import hmac
 from typing import Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, status
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.agent.graph import get_runner
 from app.agent.schemas import ApprovalRequest, InvestigateRequest
-from app.config import get_settings
+from app.config import get_settings, validate_production_secret
 from app.db import check_db_health
 from app.mcp_client import get_mcp_client
 
 settings = get_settings()
+validate_production_secret(settings)
 
 
 def verify_internal_secret(
@@ -26,18 +26,11 @@ def verify_internal_secret(
     if not hmac.compare_digest(x_internal_secret.encode("utf-8"), expected.encode("utf-8")):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Unauthorized")
 
+
 app = FastAPI(
     title="VIGIL-AI Incident Investigation Service",
     description="LangGraph + MCP + pgvector autonomous root-cause investigation service for VIGIL.",
     version="0.1.0",
-)
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
 )
 
 

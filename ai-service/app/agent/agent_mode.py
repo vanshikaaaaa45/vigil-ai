@@ -153,8 +153,8 @@ async def run_agent_investigation(
     settings: Settings,
     agent_llm_fn: Optional[Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]] = None,
     heuristic_fn: Optional[Callable[[InvestigationState, dict[str, Any]], RCADiagnosis]] = None,
-) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], Optional[RCADiagnosis], bool]:
-    """Run bounded tool-calling loop and return evidence, tool traces, agent_trace, similar, diagnosis, llm_used."""
+) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], Optional[RCADiagnosis], bool, bool, Optional[str]]:
+    """Run bounded tool-calling loop and return evidence, traces, similar, diagnosis, llm_used, budget_exhausted, fallback_reason."""
     uid = state["user_id"]
     max_steps = max(1, int(settings.agent_max_steps))
     max_tokens = max(500, int(settings.agent_max_tokens))
@@ -167,6 +167,9 @@ async def run_agent_investigation(
     seen_calls: dict[str, dict[str, Any]] = {}
     total_tokens = 0
     t_start = time.perf_counter()
+    budget_exhausted = False
+    fallback_reason: Optional[str] = None
+    stopped_cleanly = False
 
     system_prompt = (
         "You are VIGIL-AI in autonomous tool-using SRE agent mode. "
@@ -198,6 +201,7 @@ async def run_agent_investigation(
         llm_used = True
         for step_idx in range(1, max_steps + 1):
             if (time.perf_counter() - t_start) > timeout_s or total_tokens >= max_tokens:
+                budget_exhausted = True
                 break
             decision = await agent_llm_fn(
                 {
@@ -218,12 +222,15 @@ async def run_agent_investigation(
                     diagnosis = raw_diag
                 elif isinstance(raw_diag, dict):
                     diagnosis = RCADiagnosis.model_validate(raw_diag)
+                stopped_cleanly = True
                 agent_trace.append(
                     {
                         "step": step_idx,
                         "tool": "__final__",
                         "arguments": {},
                         "result_summary": "synthesized_rca",
+                        "execution_status": "ok",
+                        "duration_ms": 0.0,
                         "tokens": step_tokens,
                     }
                 )
@@ -239,6 +246,8 @@ async def run_agent_investigation(
                         "tool": tool_name,
                         "arguments": raw_args if isinstance(raw_args, dict) else {},
                         "result_summary": f"rejected: {err_msg}",
+                        "execution_status": "rejected",
+                        "duration_ms": 0.0,
                         "tokens": step_tokens,
                     }
                 )
@@ -252,6 +261,8 @@ async def run_agent_investigation(
                         "tool": tool_name,
                         "arguments": validated_args,
                         "result_summary": "duplicate_call_skipped",
+                        "execution_status": "duplicate_skipped",
+                        "duration_ms": 0.0,
                         "tokens": step_tokens,
                     }
                 )
@@ -275,9 +286,13 @@ async def run_agent_investigation(
                     "tool": tool_name,
                     "arguments": validated_args,
                     "result_summary": _summarize_tool_result(tool_name, res),
+                    "execution_status": "ok",
+                    "duration_ms": ms,
                     "tokens": step_tokens,
                 }
             )
+        if not stopped_cleanly and len(agent_trace) >= max_steps:
+            budget_exhausted = True
 
     # Branch 2: Live Groq tool-calling loop
     elif settings.groq_api_key.strip():
@@ -292,6 +307,7 @@ async def run_agent_investigation(
 
             for step_idx in range(1, max_steps + 1):
                 if (time.perf_counter() - t_start) > timeout_s or total_tokens >= max_tokens:
+                    budget_exhausted = True
                     break
                 ai_msg: AIMessage = await llm_with_tools.ainvoke(messages)
                 messages.append(ai_msg)
@@ -302,12 +318,15 @@ async def run_agent_investigation(
 
                 tool_calls = getattr(ai_msg, "tool_calls", None) or []
                 if not tool_calls:
+                    stopped_cleanly = True
                     agent_trace.append(
                         {
                             "step": step_idx,
                             "tool": "__stop__",
                             "arguments": {},
                             "result_summary": "model_stopped_tool_calling",
+                            "execution_status": "ok",
+                            "duration_ms": 0.0,
                             "tokens": step_tokens,
                         }
                     )
@@ -375,12 +394,15 @@ async def run_agent_investigation(
                             "tokens": step_tokens,
                         }
                     )
+            if not stopped_cleanly and len(agent_trace) >= max_steps:
+                budget_exhausted = True
         except Exception as exc:
             logger.warning("Groq agent loop failed, falling back to heuristic: %s", exc)
             llm_used = False
+            fallback_reason = f"groq_agent_error: {exc}"
 
     if diagnosis is None and heuristic_fn is not None:
         state_with_sim = {**state, "similar_incidents": similar_incidents}
         diagnosis = heuristic_fn(state_with_sim, evidence)
 
-    return evidence, mcp_tool_calls, agent_trace, similar_incidents, diagnosis, llm_used
+    return evidence, mcp_tool_calls, agent_trace, similar_incidents, diagnosis, llm_used, budget_exhausted, fallback_reason

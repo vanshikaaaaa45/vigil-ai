@@ -15,6 +15,7 @@ const status   = require('../controllers/status');
 const { query } = require('../config/db');
 const { checkLimit } = require('../middlewares/limits');
 const maintenance = require('../controllers/maintenance');
+const { assertSafeOutboundUrl } = require('../utils/ssrfGuard');
 
 // ── Rate limiters ─────────────────────────────────────────────────
 const authLim   = limit({ windowMs: 15*60*1000, max: 10,  message: { error: 'Too many attempts' } });
@@ -93,6 +94,20 @@ router.get('/settings/notifications', requireAuth, async (req, res) => {
 router.patch('/settings/notifications', requireAuth, async (req, res) => {
   try {
     const { monitor_alerts, log_alert_rules, relay_failures, weekly_summary, slack_webhook_url, discord_webhook_url } = req.body;
+    if (slack_webhook_url) {
+      try {
+        await assertSafeOutboundUrl(slack_webhook_url);
+      } catch (ssrfErr) {
+        return res.status(400).json({ error: `Invalid slack_webhook_url: ${ssrfErr.message}` });
+      }
+    }
+    if (discord_webhook_url) {
+      try {
+        await assertSafeOutboundUrl(discord_webhook_url);
+      } catch (ssrfErr) {
+        return res.status(400).json({ error: `Invalid discord_webhook_url: ${ssrfErr.message}` });
+      }
+    }
     const { rows } = await query(
       `UPDATE notification_settings
        SET monitor_alerts      = COALESCE($1, monitor_alerts),

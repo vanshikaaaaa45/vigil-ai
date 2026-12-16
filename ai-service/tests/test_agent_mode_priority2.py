@@ -216,3 +216,51 @@ async def test_agent_mode_rejects_invalid_args_and_ignores_model_user_id():
     flat_params = [p for tup in cursor.seen_params for p in tup]
     assert "real-tenant" in flat_params
     assert "attacker-tenant" not in flat_params
+
+
+@pytest.mark.anyio
+async def test_agent_mode_selects_different_tools_by_incident_context_and_marks_budget_exhausted():
+    cursor = RecordingScriptedCursor()
+
+    async def context_aware_agent(ctx: dict) -> dict:
+        trigger = ctx["state"].get("trigger_type")
+        step = ctx["step"]
+        if trigger == "relay_failed":
+            if step == 1:
+                return {"type": "tool_call", "tool": "get_failed_relay_deliveries", "arguments": {"limit": 5}, "tokens": 90}
+            return {
+                "type": "final",
+                "tokens": 100,
+                "diagnosis": RCADiagnosis(
+                    root_cause="Relay webhook listener down",
+                    confidence=0.85,
+                    severity="high",
+                    service_name="billing-webhooks",
+                    blast_radius=[],
+                    proposed_action=ProposedAction(
+                        action_type="replay_relay_deliveries",
+                        target_id="evt-1",
+                        target_label="Replay",
+                        reason="Webhook failed",
+                        risk_level="medium",
+                        payload={"event_ids": ["evt-1"]},
+                    ),
+                ),
+            }
+        # Default watch_down -> calls get_monitor_metrics without finishing within max_steps=1
+        return {"type": "tool_call", "tool": "get_monitor_metrics", "arguments": {"window_minutes": 15}, "tokens": 90}
+
+    relay_runner = _make_agent_runner(cursor=cursor, agent_llm_fn=context_aware_agent, max_steps=4)
+    relay_inv = await relay_runner.start_investigation(
+        InvestigateRequest(user_id="t-ctx", trigger_type="relay_failed", title="Relay down", mode="agent")
+    )
+    assert relay_inv["agent_trace"][0]["tool"] == "get_failed_relay_deliveries"
+    assert relay_inv["budget_exhausted"] is False
+
+    watch_runner = _make_agent_runner(cursor=cursor, agent_llm_fn=context_aware_agent, max_steps=1)
+    watch_inv = await watch_runner.start_investigation(
+        InvestigateRequest(user_id="t-ctx", trigger_type="watch_down", title="Watch down", mode="agent")
+    )
+    assert watch_inv["agent_trace"][0]["tool"] == "get_monitor_metrics"
+    assert watch_inv["budget_exhausted"] is True
+    assert watch_inv["incomplete"] is True

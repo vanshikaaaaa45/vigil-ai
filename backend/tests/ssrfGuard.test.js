@@ -49,3 +49,19 @@ test('assertSafeOutboundUrl blocks DNS rebinding to private IP and allows public
   assert.equal(ok, 'https://api.github.com/zen');
 });
 
+
+test('isPrivateOrUnsafeIp and assertSafeOutboundUrl block alternate IP encodings and IPv4-mapped IPv6', async () => {
+  assert.equal(isPrivateOrUnsafeIp('::ffff:127.0.0.1'), true);
+  await assert.rejects(
+    () => assertSafeOutboundUrl('http://2130706433/admin'),
+    /SSRF protection/
+  );
+  await assert.rejects(
+    () => assertSafeOutboundUrl('http://0x7f000001/admin'),
+    /SSRF protection/
+  );
+  await assert.rejects(
+    () => assertSafeOutboundUrl('http://0177.0.0.1/admin'),
+    /SSRF protection/
+  );
+});

@@ -72,6 +72,10 @@ class InvestigationStore:
         similar_incidents: list[dict[str, Any]],
         proposed_action: Optional[dict[str, Any]],
         agent_trace: Optional[list[dict[str, Any]]] = None,
+        diagnosis_mode: str = "pipeline_heuristic",
+        fallback_reason: Optional[str] = None,
+        incomplete: bool = False,
+        budget_exhausted: bool = False,
     ) -> Optional[dict[str, Any]]:
         with self._conn_factory() as conn:
             with conn.cursor() as cur:
@@ -89,7 +93,11 @@ class InvestigationStore:
                         timeline = %s::jsonb,
                         similar_incidents = %s::jsonb,
                         proposed_action = %s::jsonb,
-                        agent_trace = %s::jsonb
+                        agent_trace = %s::jsonb,
+                        diagnosis_mode = %s,
+                        fallback_reason = %s,
+                        incomplete = %s,
+                        budget_exhausted = %s
                     WHERE id = %s AND user_id = %s
                     RETURNING *
                     """,
@@ -106,6 +114,10 @@ class InvestigationStore:
                         json.dumps(_json_safe(similar_incidents)),
                         json.dumps(_json_safe(proposed_action)) if proposed_action is not None else None,
                         json.dumps(_json_safe(agent_trace or [])),
+                        diagnosis_mode,
+                        fallback_reason,
+                        bool(incomplete),
+                        bool(budget_exhausted),
                         investigation_id,
                         user_id,
                     ),
@@ -265,6 +277,24 @@ class InvestigationStore:
                 row = cur.fetchone()
             conn.commit()
         return _json_safe(dict(row))
+
+    def list_recoverable_investigations(self, limit: int = 20) -> list[dict[str, Any]]:
+        """Find approved/executing investigations that may have been interrupted by a crash."""
+        with self._conn_factory() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT *
+                    FROM ai_investigations
+                    WHERE status IN ('approved', 'executing')
+                      AND action_result IS NULL
+                    ORDER BY decided_at ASC NULLS LAST, created_at ASC
+                    LIMIT %s
+                    """,
+                    (max(1, min(int(limit), 100)),),
+                )
+                rows = cur.fetchall()
+        return _serialize_rows(rows)
 
     def get_investigation(self, *, investigation_id: str, user_id: str) -> Optional[dict[str, Any]]:
         with self._conn_factory() as conn:

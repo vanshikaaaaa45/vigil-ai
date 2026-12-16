@@ -79,6 +79,11 @@ async function assertSafeOutboundUrl(rawUrl, options = {}) {
     throw new Error('Blocked unsafe localhost/private hostname (SSRF protection)');
   }
 
+  // Block alternate numeric/hex/octal IP encodings (e.g. 2130706433, 0x7f000001, 0177.0.0.1)
+  if (/^\d+$/.test(host) || /^0x[0-9a-f]+$/i.test(host) || /^0[0-7]+\./.test(host)) {
+    throw new Error('Blocked alternate IP encoding (SSRF protection)');
+  }
+
   if (net.isIP(host)) {
     if (isPrivateOrUnsafeIp(host)) {
       throw new Error('Blocked private or loopback IP address (SSRF protection)');
