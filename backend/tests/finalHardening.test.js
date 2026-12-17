@@ -75,3 +75,17 @@ test('auth.refresh rejects untrusted origin (CSRF) and rotates refresh tokens', 
     if (prevJwtSec === undefined) delete process.env.JWT_SECRET; else process.env.JWT_SECRET = prevJwtSec;
   }
 });
+
+test('email.sendPasswordReset returns { sent: false } when SMTP_HOST is unconfigured', async () => {
+  const prevHost = process.env.SMTP_HOST;
+  delete process.env.SMTP_HOST;
+  delete require.cache[require.resolve('../services/email')];
+  try {
+    const emailSvc = require('../services/email');
+    const res = await emailSvc.sendPasswordReset({ email: 'test@vigil.local', name: 'Test' }, 'tok-123');
+    assert.equal(res.sent, false);
+    assert.equal(res.reason, 'smtp_unconfigured');
+  } finally {
+    if (prevHost !== undefined) process.env.SMTP_HOST = prevHost;
+  }
+});

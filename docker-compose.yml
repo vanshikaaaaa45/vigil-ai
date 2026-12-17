@@ -72,6 +72,11 @@ services:
       FRONTEND_URL: ${FRONTEND_URL:-http://localhost:5173}
       AI_SERVICE_URL: http://ai-service:8001
       INTERNAL_SERVICE_SECRET: ${INTERNAL_SERVICE_SECRET:-dev-internal-secret-change-me}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      EMAIL_FROM: ${EMAIL_FROM:-VIGIL <noreply@vigil-ai.local>}
     ports:
       - "5001:5001"
     depends_on:

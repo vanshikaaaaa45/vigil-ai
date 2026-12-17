@@ -1,11 +1,16 @@
 const nodemailer = require('nodemailer');
 
-const transport = nodemailer.createTransport({
-  host: process.env.SMTP_HOST,
-  port: Number(process.env.SMTP_PORT) || 587,
-  secure: false,
-  auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS },
-});
+const smtpPort = Number(process.env.SMTP_PORT) || 587;
+const transport = process.env.SMTP_HOST
+  ? nodemailer.createTransport({
+      host: process.env.SMTP_HOST,
+      port: smtpPort,
+      secure: smtpPort === 465,
+      auth: process.env.SMTP_USER
+        ? { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS }
+        : undefined,
+    })
+  : null;
 
 // ── Base HTML wrapper ─────────────────────────────────────────────
 const wrap = (body) => `
@@ -31,8 +36,24 @@ const wrap = (body) => `
   </div>
 </div></body></html>`;
 
-const send = ({ to, subject, html }) =>
-  transport.sendMail({ from: process.env.EMAIL_FROM, to, subject, html }).catch(console.error);
+const send = async ({ to, subject, html }) => {
+  if (!transport) {
+    console.warn(`[email] SMTP_HOST not configured; skipped "${subject}" to ${to}`);
+    return { sent: false, reason: 'smtp_unconfigured' };
+  }
+  try {
+    const info = await transport.sendMail({
+      from: process.env.EMAIL_FROM || 'VIGIL <noreply@vigil-ai.local>',
+      to,
+      subject,
+      html,
+    });
+    return { sent: true, messageId: info?.messageId || null };
+  } catch (err) {
+    console.error('[email] sendMail failed:', err.message);
+    return { sent: false, reason: err.message };
+  }
+};
 
 // ── Email templates ───────────────────────────────────────────────
 
@@ -170,7 +191,7 @@ const sendDiscord = async (webhookUrl, rule, count) => {
 };
 
 const sendIncidentEscalation = async (user, { investigationId, serviceName, targetLabel, rootCause = '' }) => {
-  if (!process.env.SMTP_HOST || !user?.email) {
+  if (!transport || !user?.email) {
     return { sent: false, reason: 'smtp_or_email_unconfigured' };
   }
   const appUrl = (process.env.FRONTEND_URL || 'http://localhost:5173').replace(/\/$/, '');

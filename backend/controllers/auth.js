@@ -231,8 +231,14 @@ exports.forgotPassword = async (req, res) => {
       `UPDATE users SET reset_token=$1, reset_token_exp=NOW()+INTERVAL '1 hour' WHERE id=$2`,
       [token, rows[0].id]
     );
-    email.sendPasswordReset(rows[0], token).catch(console.error);
-    res.json({ message: 'Password reset link sent! Check your inbox (and spam folder).' });
+    const emailRes = await email.sendPasswordReset(rows[0], token);
+    if (!emailRes?.sent) {
+      return res.status(503).json({
+        error: 'Email delivery is not configured or failed on this server (SMTP_HOST missing or unreachable).',
+        email_sent: false,
+      });
+    }
+    res.json({ message: 'Password reset link sent! Check your inbox (and spam folder).', email_sent: true });
   } catch {
     res.status(500).json({ error: 'Failed' });
   }
