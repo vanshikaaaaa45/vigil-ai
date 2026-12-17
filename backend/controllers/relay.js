@@ -219,17 +219,21 @@ async function fanOut(event, listeners) {
 }
 
 async function deliver(event, listener, attempt) {
+  const webhookSecret = process.env.WEBHOOK_SECRET;
+  if (!webhookSecret && process.env.NODE_ENV === 'production') {
+    throw new Error('WEBHOOK_SECRET is required in production');
+  }
   const sig = crypto
-    .createHmac('sha256', process.env.WEBHOOK_SECRET || 'secret')
+    .createHmac('sha256', webhookSecret || 'dev_webhook_secret')
     .update(JSON.stringify(event.payload))
     .digest('hex');
 
   try {
-    const { assertSafeOutboundUrl } = require('../utils/ssrfGuard');
-    const safeUrl = await assertSafeOutboundUrl(listener.url);
-    const resp = await axios.post(safeUrl, event.payload, {
+    const { safeHttpRequest } = require('../utils/ssrfGuard');
+    const resp = await safeHttpRequest(listener.url, {
+      method: 'POST',
+      data: event.payload,
       timeout: 10_000,
-      maxRedirects: 0,
       maxContentLength: 1024 * 1024,
       maxBodyLength: 1024 * 1024,
       headers: {
@@ -283,3 +287,53 @@ async function deliver(event, listener, attempt) {
     }
   }
 }
+
+async function deliverOnce(event, listener, attempt = 1, options = {}) {
+  const webhookSecret = process.env.WEBHOOK_SECRET;
+  if (!webhookSecret && process.env.NODE_ENV === 'production') {
+    throw new Error('WEBHOOK_SECRET is required in production');
+  }
+  const sig = crypto
+    .createHmac('sha256', webhookSecret || 'dev_webhook_secret')
+    .update(JSON.stringify(event.payload))
+    .digest('hex');
+
+  try {
+    const { safeHttpRequest } = require('../utils/ssrfGuard');
+    const resp = await safeHttpRequest(listener.url, {
+      method: 'POST',
+      data: event.payload,
+      timeout: 10_000,
+      maxContentLength: 1024 * 1024,
+      maxBodyLength: 1024 * 1024,
+      allowLocalDev: options.allowLocalDev,
+      headers: {
+        'Content-Type':      'application/json',
+        'X-Vigil-Event':     event.event_type,
+        'X-Vigil-Event-Id':  event.id,
+        'X-Vigil-Signature': `sha256=${sig}`,
+        'X-Vigil-Timestamp': String(Date.now()),
+      },
+    });
+    if (resp.status >= 400) {
+      throw Object.assign(new Error(`HTTP ${resp.status}`), { response: resp });
+    }
+    await query(
+      `UPDATE relay_deliveries SET status='delivered', http_status=$1, attempts=$2, error=NULL, delivered_at=NOW()
+       WHERE event_id=$3 AND listener_id=$4`,
+      [resp.status, attempt, event.id, listener.id]
+    );
+    return { delivered: true, http_status: resp.status };
+  } catch (err) {
+    const httpStatus = err.response?.status || null;
+    await query(
+      `UPDATE relay_deliveries
+       SET status='failed', http_status=$1, attempts=$2, error=$3, next_retry=NULL
+       WHERE event_id=$4 AND listener_id=$5`,
+      [httpStatus, attempt, String(err.message).slice(0, 500), event.id, listener.id]
+    );
+    return { delivered: false, http_status: httpStatus, error: err.message };
+  }
+}
+
+exports.deliverOnce = deliverOnce;

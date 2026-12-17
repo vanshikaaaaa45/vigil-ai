@@ -3,7 +3,7 @@ const axios = require('axios');
 const { Queue } = require('bullmq');
 const { query } = require('../config/db');
 const aiClient = require('../services/aiClient');
-const { assertSafeOutboundUrl } = require('../utils/ssrfGuard');
+const { safeHttpRequest } = require('../utils/ssrfGuard');
 const { sendIncidentEscalation } = require('../services/email');
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -20,6 +20,41 @@ function constantTimeSecretMatch(provided, expected) {
   const b = Buffer.from(String(expected), 'utf8');
   if (a.length !== b.length) return false;
   return crypto.timingSafeEqual(a, b);
+}
+
+function sortJsonKeys(val) {
+  if (Array.isArray(val)) return val.map(sortJsonKeys);
+  if (val && typeof val === 'object') {
+    const out = {};
+    for (const k of Object.keys(val).sort()) {
+      out[k] = sortJsonKeys(val[k]);
+    }
+    return out;
+  }
+  return val;
+}
+
+function canonicalJson(val) {
+  return JSON.stringify(sortJsonKeys(val));
+}
+
+function computeProposalHash({
+  investigationId,
+  userId,
+  actionType,
+  targetId = '',
+  payload = {},
+  proposalVersion = 1,
+}) {
+  const canonical = {
+    investigation_id: String(investigationId),
+    user_id: String(userId),
+    action_type: String(actionType),
+    target_id: String(targetId || ''),
+    payload: payload || {},
+    proposal_version: Number(proposalVersion || 1),
+  };
+  return crypto.createHash('sha256').update(canonicalJson(canonical), 'utf8').digest('hex');
 }
 
 const handleProxyError = (res, err, fallbackMsg) => {
@@ -149,7 +184,16 @@ exports.executeInternalAction = async (req, res) => {
     return res.status(401).json({ error: 'Unauthorized internal action callback' });
   }
 
-  const { user_id, investigation_id, execution_key, action_type, target_id, payload = {} } = req.body || {};
+  const {
+    user_id,
+    investigation_id,
+    execution_key,
+    proposal_hash,
+    proposal_version = 1,
+    action_type,
+    target_id,
+    payload = {},
+  } = req.body || {};
 
   // 1-2) Require valid investigation_id and action_type
   if (!investigation_id || !UUID_RE.test(String(investigation_id))) {
@@ -167,7 +211,9 @@ exports.executeInternalAction = async (req, res) => {
   try {
     // 3) Load persisted investigation from PostgreSQL
     const { rows: invRows } = await query(
-      'SELECT id, user_id, status, proposed_action, execution_key, action_result FROM ai_investigations WHERE id=$1 LIMIT 1',
+      `SELECT id, user_id, status, proposed_action, execution_key, action_result,
+              proposal_version, proposal_hash, canonical_proposal, decided_by, decided_at
+       FROM ai_investigations WHERE id=$1 LIMIT 1`,
       [investigation_id]
     );
     const inv = invRows[0];
@@ -200,7 +246,28 @@ exports.executeInternalAction = async (req, res) => {
       return res.status(409).json({ error: 'Requested target_id does not match persisted proposed_action' });
     }
 
-    // 8) Verify execution_key consistency
+    // 8) Canonicalize and compare the complete payload + verify proposal_hash
+    const storedPayload = storedProposal.payload && typeof storedProposal.payload === 'object' ? storedProposal.payload : {};
+    if (canonicalJson(payload) !== canonicalJson(storedPayload)) {
+      return res.status(409).json({ error: 'Requested payload does not match persisted approved proposal' });
+    }
+    const effectiveVersion = Number(inv.proposal_version || proposal_version || 1);
+    const expectedHash = computeProposalHash({
+      investigationId: investigation_id,
+      userId: trustedUserId,
+      actionType: storedProposal.action_type,
+      targetId: storedProposal.target_id || '',
+      payload: storedPayload,
+      proposalVersion: effectiveVersion,
+    });
+    if (inv.proposal_hash && !constantTimeSecretMatch(inv.proposal_hash, expectedHash)) {
+      return res.status(409).json({ error: 'Persisted proposal_hash integrity mismatch' });
+    }
+    if (proposal_hash && !constantTimeSecretMatch(proposal_hash, expectedHash)) {
+      return res.status(409).json({ error: 'Requested proposal_hash does not match approved proposal' });
+    }
+
+    // 9) Verify execution_key consistency
     if (inv.execution_key) {
       if (execKey && execKey !== inv.execution_key) {
         return res.status(409).json({ error: 'Execution key mismatch' });
@@ -210,7 +277,8 @@ exports.executeInternalAction = async (req, res) => {
       execKey = `exec-${investigation_id}`;
     }
 
-    // 9) Durable atomic execution claim in `action_executions`
+    // 10) Durable atomic lease claim in `action_executions`
+    const leaseOwner = `node-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
     await query(
       `INSERT INTO action_executions (investigation_id, user_id, execution_key, action_type, target_id, status)
        VALUES ($1, $2, $3, $4, $5, 'pending')
@@ -222,12 +290,18 @@ exports.executeInternalAction = async (req, res) => {
       `UPDATE action_executions
        SET status = 'executing',
            attempt_count = attempt_count + 1,
-           started_at = COALESCE(started_at, NOW())
+           last_attempt_at = NOW(),
+           started_at = COALESCE(started_at, NOW()),
+           lease_owner = $3,
+           lease_expires_at = NOW() + INTERVAL '60 seconds'
        WHERE investigation_id = $1
          AND execution_key = $2
-         AND status IN ('pending', 'execution_failed')
+         AND (
+           status IN ('pending', 'execution_failed')
+           OR (status = 'executing' AND lease_expires_at IS NOT NULL AND lease_expires_at < NOW())
+         )
        RETURNING *`,
-      [investigation_id, execKey]
+      [investigation_id, execKey, leaseOwner]
     );
 
     if (!claimedRows[0]) {
@@ -239,6 +313,11 @@ exports.executeInternalAction = async (req, res) => {
         return res.status(409).json({
           error: 'Action already executed for this investigation',
           result: existingExec[0].result,
+        });
+      }
+      if (existingExec[0]?.status === 'uncertain') {
+        return res.status(409).json({
+          error: 'Previous execution outcome is uncertain; manual reconciliation required',
         });
       }
       return res.status(409).json({ error: 'Execution already in progress' });
@@ -280,7 +359,7 @@ exports.executeInternalAction = async (req, res) => {
       }
 
       const { rows: ownedEvents } = await query(
-        `SELECT re.id
+        `SELECT re.*
          FROM relay_events re
          JOIN relay_channels rc ON rc.id = re.channel_id
          WHERE re.id = ANY($1::uuid[]) AND rc.user_id = $2`,
@@ -290,41 +369,70 @@ exports.executeInternalAction = async (req, res) => {
         return failExecution(404, 'One or more relay events not found for user');
       }
 
+      const { deliverOnce } = require('./relay');
       let updatedCount = 0;
-      for (const eid of eventIds) {
-        const { rows } = await query(
-          `UPDATE relay_deliveries rd
-           SET status='delivered', http_status=200, attempts=attempts+1, error=NULL, delivered_at=NOW()
-           FROM relay_events re
-           JOIN relay_channels rc ON rc.id = re.channel_id
-           WHERE rd.event_id = re.id
-             AND re.id = $1
-             AND rc.user_id = $2
-             AND rd.status IN ('failed', 'retrying')
-           RETURNING rd.id`,
-          [eid, trustedUserId]
+      let failedCount = 0;
+      let simulatedUsed = false;
+
+      for (const ev of ownedEvents) {
+        const { rows: listeners } = await query(
+          'SELECT * FROM relay_listeners WHERE channel_id=$1 AND is_active=TRUE',
+          [ev.channel_id]
         );
-        updatedCount += rows.length;
+        for (const listener of listeners) {
+          const isDemoListener = String(listener.url).includes('vigil-demo.internal');
+          if (isDemoListener) {
+            if (process.env.ENABLE_DEMO === 'true' && process.env.NODE_ENV !== 'production') {
+              simulatedUsed = true;
+              const { rows } = await query(
+                `UPDATE relay_deliveries
+                 SET status='delivered', http_status=200, attempts=attempts+1, error=NULL, delivered_at=NOW()
+                 WHERE event_id=$1 AND listener_id=$2 AND status IN ('failed', 'retrying')
+                 RETURNING id`,
+                [ev.id, listener.id]
+              );
+              updatedCount += rows.length;
+            } else {
+              failedCount += 1;
+            }
+            continue;
+          }
+
+          const { rows: delRows } = await query(
+            'SELECT attempts FROM relay_deliveries WHERE event_id=$1 AND listener_id=$2 LIMIT 1',
+            [ev.id, listener.id]
+          );
+          const nextAttempt = Number(delRows[0]?.attempts || 0) + 1;
+          const resDelivery = await deliverOnce(ev, listener, nextAttempt);
+          if (resDelivery.delivered) updatedCount += 1;
+          else failedCount += 1;
+        }
       }
 
-      // Also recover simulated monitor if part of the cascade
-      await query(
-        `UPDATE monitors SET last_status='up', last_response_ms=48, last_checked_at=NOW()
-         WHERE user_id=$1 AND url='https://payments.vigil-demo.internal/checkout'`,
-        [trustedUserId]
-      );
-      await query(
-        `UPDATE incidents SET status='resolved', resolved_at=NOW(),
-         duration_seconds=GREATEST(1, EXTRACT(EPOCH FROM (NOW()-started_at))::int)
-         WHERE user_id=$1 AND status='open'
-           AND monitor_id IN (SELECT id FROM monitors WHERE user_id=$1 AND url='https://payments.vigil-demo.internal/checkout')`,
-        [trustedUserId]
-      );
+      if (simulatedUsed) {
+        await query(
+          `UPDATE monitors SET last_status='up', last_response_ms=48, last_checked_at=NOW()
+           WHERE user_id=$1 AND url='https://payments.vigil-demo.internal/checkout'`,
+          [trustedUserId]
+        );
+        await query(
+          `UPDATE incidents SET status='resolved', resolved_at=NOW(),
+           duration_seconds=GREATEST(1, EXTRACT(EPOCH FROM (NOW()-started_at))::int)
+           WHERE user_id=$1 AND status='open'
+             AND monitor_id IN (SELECT id FROM monitors WHERE user_id=$1 AND url='https://payments.vigil-demo.internal/checkout')`,
+          [trustedUserId]
+        );
+      }
+
+      if (updatedCount === 0 && failedCount > 0) {
+        return failExecution(502, `Relay redelivery failed for all ${failedCount} listener(s)`);
+      }
 
       return completeExecution({
         action_type,
         replayed_events: eventIds,
         deliveries_recovered: updatedCount,
+        deliveries_failed: failedCount,
       });
     }
 
@@ -400,36 +508,38 @@ exports.executeInternalAction = async (req, res) => {
       let slackAttempts = 0;
       let slackError = null;
       const slackUrl = nsRows[0]?.slack_webhook_url;
+      let configuredCount = 0;
+      let deliveredCount = 0;
 
       if (slackUrl) {
-        try {
-          const safeUrl = await assertSafeOutboundUrl(slackUrl);
-          const maxAttempts = 3;
-          for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-            slackAttempts = attempt;
-            try {
-              await axios.post(
-                safeUrl,
-                {
-                  text: `:rotating_light: *VIGIL-AI Escalation* — ${targetLabel}\nInvestigation: \`${investigation_id || 'N/A'}\` | Service: \`${serviceName || 'unknown'}\``,
-                },
-                { timeout: 5000, maxRedirects: 0, maxContentLength: 1024 * 64 }
-              );
-              slackSent = true;
-              slackError = null;
-              break;
-            } catch (postErr) {
-              slackError = postErr.message;
-            }
+        configuredCount += 1;
+        const maxAttempts = 3;
+        for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+          slackAttempts = attempt;
+          try {
+            await safeHttpRequest(slackUrl, {
+              method: 'POST',
+              data: {
+                text: `:rotating_light: *VIGIL-AI Escalation* — ${targetLabel}\nInvestigation: \`${investigation_id || 'N/A'}\` | Service: \`${serviceName || 'unknown'}\``,
+              },
+              timeout: 5000,
+              maxContentLength: 64 * 1024,
+            });
+            slackSent = true;
+            slackError = null;
+            deliveredCount += 1;
+            break;
+          } catch (postErr) {
+            slackError = postErr.message;
           }
-        } catch (ssrfErr) {
-          slackError = ssrfErr.message;
         }
       }
 
       let emailSent = false;
       let emailError = null;
-      if (userRows[0]?.email) {
+      const smtpConfigured = Boolean(process.env.SMTP_HOST);
+      if (smtpConfigured && userRows[0]?.email) {
+        configuredCount += 1;
         try {
           const emailRes = await sendIncidentEscalation(userRows[0], {
             investigationId: investigation_id,
@@ -437,14 +547,24 @@ exports.executeInternalAction = async (req, res) => {
             targetLabel,
           });
           emailSent = Boolean(emailRes?.sent);
+          if (emailSent) deliveredCount += 1;
+          else emailError = emailRes?.reason || 'smtp_not_sent';
         } catch (errMail) {
           emailError = errMail.message;
         }
       }
 
+      if (configuredCount === 0) {
+        return failExecution(422, 'no_destination_configured: configure Slack webhook or SMTP email');
+      }
+      if (deliveredCount === 0) {
+        return failExecution(502, `Escalation failed across all ${configuredCount} destination(s)`);
+      }
+
+      const escalationStatus = deliveredCount === configuredCount ? 'delivered' : 'partially_delivered';
       return completeExecution({
         action_type,
-        status: 'escalated',
+        status: escalationStatus,
         target_label: targetLabel,
         slack_sent: slackSent,
         slack_attempts: slackAttempts,

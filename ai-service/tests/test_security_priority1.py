@@ -215,7 +215,7 @@ async def test_failed_execution_marks_execution_failed_and_skips_memory():
         yield FakeConn()
 
     class FailingExecutor(ActionExecutor):
-        async def execute(self, *, user_id: str, investigation_id: str, proposed_action: dict, execution_key=None):
+        async def execute(self, *, user_id: str, investigation_id: str, proposed_action: dict, **kwargs):
             return {"executed": False, "action_type": proposed_action.get("action_type"), "error": "downstream 500"}
 
     settings = Settings(groq_api_key="")

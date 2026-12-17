@@ -146,9 +146,21 @@ router.post('/ai/investigations/:id/approve',  requireAuth, resolveTeamOwner, ai
 router.post('/ai/simulate-outage',             requireAuth, resolveTeamOwner, ai.simulateOutage);
 router.post('/ai/internal/execute-action',     ai.executeInternalAction);
 
-// ── Health ────────────────────────────────────────────────────────
+// ── Health & Readiness ────────────────────────────────────────────
 router.get('/health', (req, res) =>
   res.json({ status: 'ok', ts: new Date().toISOString() })
 );
+
+router.get('/ready', async (req, res) => {
+  try {
+    await query('SELECT 1');
+    const { redis } = require('../config/redis');
+    const pong = await redis.ping();
+    if (pong !== 'PONG') throw new Error('Redis ping failed');
+    return res.json({ status: 'ready', postgres: 'ok', redis: 'ok', ts: new Date().toISOString() });
+  } catch (err) {
+    return res.status(503).json({ status: 'not_ready', error: err.message });
+  }
+});
 
 module.exports = router;

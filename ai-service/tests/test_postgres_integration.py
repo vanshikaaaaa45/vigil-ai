@@ -82,6 +82,9 @@ def _ensure_minimal_schema(conn) -> bool:
               fallback_reason TEXT,
               incomplete BOOLEAN NOT NULL DEFAULT FALSE,
               budget_exhausted BOOLEAN NOT NULL DEFAULT FALSE,
+              proposal_version INTEGER NOT NULL DEFAULT 1,
+              proposal_hash VARCHAR(64),
+              canonical_proposal JSONB,
               created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
               updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             )

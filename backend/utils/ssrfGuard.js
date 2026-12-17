@@ -1,5 +1,8 @@
 const dns = require('dns').promises;
+const http = require('http');
+const https = require('https');
 const net = require('net');
+const axios = require('axios');
 
 const BLOCKED_HOSTNAMES = new Set([
   'localhost',
@@ -43,7 +46,7 @@ function isPrivateOrUnsafeIp(ip) {
  * Blocks private RFC1918 networks, loopback, link-local cloud metadata (169.254.169.254),
  * and internal hostnames.
  */
-async function assertSafeOutboundUrl(rawUrl, options = {}) {
+async function resolveAndPinUrl(rawUrl, options = {}) {
   const allowLocalDev = options.allowLocalDev ?? process.env.ALLOW_LOCAL_MONITOR_URLS === 'true';
   const lookupFn = options.lookupFn || ((host) => dns.lookup(host, { all: true }));
 
@@ -72,7 +75,13 @@ async function assertSafeOutboundUrl(rawUrl, options = {}) {
   }
 
   if (allowLocalDev && (host === 'localhost' || host === '127.0.0.1' || host === '::1')) {
-    return parsed.toString();
+    const ip = host === 'localhost' ? '127.0.0.1' : host;
+    return {
+      url: parsed.toString(),
+      parsed,
+      pinnedIp: ip,
+      family: net.isIPv6(ip) ? 6 : 4,
+    };
   }
 
   if (BLOCKED_HOSTNAMES.has(host) || host.endsWith('.localhost') || host.endsWith('.local')) {
@@ -88,29 +97,96 @@ async function assertSafeOutboundUrl(rawUrl, options = {}) {
     if (isPrivateOrUnsafeIp(host)) {
       throw new Error('Blocked private or loopback IP address (SSRF protection)');
     }
-    return parsed.toString();
+    return {
+      url: parsed.toString(),
+      parsed,
+      pinnedIp: host,
+      family: net.isIPv6(host) ? 6 : 4,
+    };
   }
 
   try {
     const records = await lookupFn(host);
-    for (const rec of records || []) {
+    if (!records || records.length === 0) {
+      throw new Error(`Unable to resolve hostname: ${host}`);
+    }
+    for (const rec of records) {
       if (isPrivateOrUnsafeIp(rec.address)) {
         throw new Error('Blocked hostname resolving to private/internal IP (SSRF protection)');
       }
     }
+    return {
+      url: parsed.toString(),
+      parsed,
+      pinnedIp: records[0].address,
+      family: records[0].family || (net.isIPv6(records[0].address) ? 6 : 4),
+    };
   } catch (err) {
-    if (err.message.includes('SSRF protection')) throw err;
-    // Allow unresolvable domains only if explicit option disables strict DNS; otherwise reject unreachable hosts
-    if (options.requireDnsResolution) {
-      throw new Error(`Unable to resolve hostname: ${host}`);
+    if (err.message.includes('SSRF protection') || err.message.includes('Unable to resolve')) {
+      throw err;
     }
+    throw new Error(`Unable to resolve hostname: ${host}`);
+  }
+}
+
+async function assertSafeOutboundUrl(rawUrl, options = {}) {
+  const res = await resolveAndPinUrl(rawUrl, options);
+  return res.url;
+}
+
+/**
+ * Centralized SSRF-safe outbound HTTP transport.
+ * Resolves DNS once, pins the validated IP onto the socket lookup while preserving
+ * TLS SNI & hostname verification, disables redirects, and enforces timeouts & size caps.
+ */
+async function safeHttpRequest(rawUrl, options = {}) {
+  const {
+    method = 'GET',
+    data = undefined,
+    headers = {},
+    timeout = 8000,
+    maxContentLength = 2 * 1024 * 1024,
+    maxBodyLength = 2 * 1024 * 1024,
+    validateStatus = undefined,
+    responseType = 'json',
+    allowLocalDev = undefined,
+    lookupFn = undefined,
+  } = options;
+
+  const allowedMethods = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE']);
+  const upperMethod = String(method || 'GET').toUpperCase();
+  if (!allowedMethods.has(upperMethod)) {
+    throw new Error(`Disallowed HTTP method: ${upperMethod}`);
   }
 
-  return parsed.toString();
+  const resolved = await resolveAndPinUrl(rawUrl, { allowLocalDev, lookupFn });
+  const pinnedLookup = (_hostname, _opts, cb) => {
+    cb(null, resolved.pinnedIp, resolved.family);
+  };
+
+  const httpAgent = new http.Agent({ lookup: pinnedLookup });
+  const httpsAgent = new https.Agent({ lookup: pinnedLookup, servername: resolved.parsed.hostname });
+
+  return axios({
+    method: upperMethod,
+    url: resolved.url,
+    data,
+    headers,
+    timeout,
+    maxRedirects: 0,
+    maxContentLength,
+    maxBodyLength,
+    responseType,
+    httpAgent,
+    httpsAgent,
+    ...(validateStatus ? { validateStatus } : {}),
+  });
 }
 
 module.exports = {
   assertSafeOutboundUrl,
+  resolveAndPinUrl,
+  safeHttpRequest,
   isPrivateOrUnsafeIp,
 };
 

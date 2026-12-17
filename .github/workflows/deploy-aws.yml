@@ -2,14 +2,16 @@ name: Deploy VIGIL-AI to AWS
 
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
+    inputs:
+      image_tag:
+        description: "Immutable commit SHA or release tag to deploy"
+        required: true
+        default: "latest"
 
 jobs:
   deploy:
     name: Build -> Push to ECR -> Deploy to EC2
-    # Runs manually anytime, or on push once repo variable AWS_DEPLOY_ENABLED=true is set
-    if: github.event_name == 'workflow_dispatch' || vars.AWS_DEPLOY_ENABLED == 'true'
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
 
     env:

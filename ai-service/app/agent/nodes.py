@@ -21,7 +21,7 @@ from app.agent.schemas import (
     RCADiagnosis,
 )
 from app.config import Settings, get_settings
-from app.investigation_store import InvestigationStore
+from app.investigation_store import InvestigationStore, build_canonical_proposal
 from app.mcp_client import VigilMCPClient
 
 logger = logging.getLogger("vigil.agent.nodes")
@@ -532,11 +532,22 @@ def create_agent_nodes(deps: AgentDeps) -> dict[str, Callable[..., Awaitable[dic
         timeline = list(state.get("timeline") or [])
 
         if decision == "approved":
+            prop = state.get("proposed_action", {})
+            _, prop_hash = build_canonical_proposal(
+                investigation_id=state["investigation_id"],
+                user_id=state["user_id"],
+                action_type=str(prop.get("action_type") or ""),
+                target_id=str(prop.get("target_id") or ""),
+                payload=prop.get("payload") or {},
+                proposal_version=1,
+            )
             action_result = await deps.action_executor.execute(
                 user_id=state["user_id"],
                 investigation_id=state["investigation_id"],
-                proposed_action=state.get("proposed_action", {}),
+                proposed_action=prop,
                 execution_key=state.get("execution_key"),
+                proposal_hash=prop_hash,
+                proposal_version=1,
             )
             status_next = "completed" if action_result.get("executed") else "execution_failed"
             detail = f"Human approved remediation: {action_result.get('action_type')} (executed={action_result.get('executed')})."

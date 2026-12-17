@@ -45,6 +45,11 @@ jobs:
         working-directory: vigil-sdk-py
         run: python -m pytest -v test_vigil_client.py
 
+      - name: Python dependency vulnerability scan
+        run: |
+          pip install pip-audit
+          pip-audit -r requirements.txt
+
   backend-checks:
     name: Node.js Backend (Tests + Real Postgres & Redis)
     runs-on: ubuntu-24.04
@@ -104,6 +109,9 @@ jobs:
         working-directory: vigil-sdk
         run: NODE_PATH=../backend/node_modules node --test test/index.test.js
 
+      - name: Backend dependency vulnerability audit
+        run: npm audit --omit=dev --audit-level=high
+
   frontend-build:
     name: React Frontend Vite Build & Compose Validation
     runs-on: ubuntu-24.04
@@ -125,4 +133,4 @@ jobs:
       - name: Validate Docker Compose manifests
         run: |
           docker compose -f docker-compose.yml config -q
-          POSTGRES_PASSWORD=ci INTERNAL_SERVICE_SECRET=ci JWT_SECRET=ci JWT_REFRESH_SECRET=ci FRONTEND_URL=http://localhost AWS_ECR_REGISTRY=123456789012.dkr.ecr.us-east-1.amazonaws.com docker compose -f docker-compose.prod.yml config -q
+          IMAGE_TAG=ci-sha-pin POSTGRES_PASSWORD=ci INTERNAL_SERVICE_SECRET=ci JWT_SECRET=ci JWT_REFRESH_SECRET=ci WEBHOOK_SECRET=ci FRONTEND_URL=http://localhost AWS_ECR_REGISTRY=123456789012.dkr.ecr.us-east-1.amazonaws.com docker compose -f docker-compose.prod.yml config -q

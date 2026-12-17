@@ -55,21 +55,27 @@ async function notifyHitlChannels(userId, investigation) {
     }
 
     if (ns.discord_webhook_url) {
-      await axios.post(ns.discord_webhook_url, {
-        embeds: [
-          {
-            title: `🤖 AI SRE Approval Required: ${investigation.title}`,
-            description: `${rootCause}\n\n**Proposed Action:** ${actionLabel}\n[Open AI War Room](${warRoomUrl})`,
-            color: 16351232,
-            fields: [
-              { name: 'Severity', value: String(investigation.severity || 'high').toUpperCase(), inline: true },
-              { name: 'Confidence', value: `${pct}%`, inline: true },
-              { name: 'Trigger', value: String(investigation.trigger_type || 'auto'), inline: true },
-            ],
-            footer: { text: 'VIGIL-AI Human-in-the-Loop Gate' },
-            timestamp: new Date().toISOString(),
-          },
-        ],
+      const { safeHttpRequest } = require('../utils/ssrfGuard');
+      await safeHttpRequest(ns.discord_webhook_url, {
+        method: 'POST',
+        timeout: 5000,
+        maxContentLength: 64 * 1024,
+        data: {
+          embeds: [
+            {
+              title: `🤖 AI SRE Approval Required: ${investigation.title}`,
+              description: `${rootCause}\n\n**Proposed Action:** ${actionLabel}\n[Open AI War Room](${warRoomUrl})`,
+              color: 16351232,
+              fields: [
+                { name: 'Severity', value: String(investigation.severity || 'high').toUpperCase(), inline: true },
+                { name: 'Confidence', value: `${pct}%`, inline: true },
+                { name: 'Trigger', value: String(investigation.trigger_type || 'auto'), inline: true },
+              ],
+              footer: { text: 'VIGIL-AI Human-in-the-Loop Gate' },
+              timestamp: new Date().toISOString(),
+            },
+          ],
+        },
       });
     }
   } catch (err) {

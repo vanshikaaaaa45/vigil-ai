@@ -15,13 +15,36 @@ const signRefresh = (userId) =>
 const hashStr = (s) => crypto.createHash('sha256').update(s).digest('hex');
 
 const isProd = process.env.NODE_ENV === 'production';
-const useSecureCookie = (process.env.FRONTEND_URL || '').startsWith('https://');
+const useSecureCookie = isProd || (process.env.FRONTEND_URL || '').startsWith('https://');
+
+const getTrustedOrigins = () =>
+  [
+    process.env.FRONTEND_URL,
+    process.env.FRONTEND_URL_PREVIEW,
+    ...(process.env.ALLOWED_ORIGINS || '').split(',').map((s) => s.trim()),
+    ...(isProd ? [] : ['http://localhost:5173', 'http://localhost:4173']),
+  ].filter(Boolean);
+
+const isTrustedRequestOrigin = (req) => {
+  const origin = req.headers?.origin;
+  const referer = req.headers?.referer;
+  const trusted = getTrustedOrigins();
+  if (origin) return trusted.includes(origin);
+  if (referer) {
+    try {
+      return trusted.includes(new URL(referer).origin);
+    } catch {
+      return false;
+    }
+  }
+  return true; // Non-browser clients without Origin/Referer
+};
 
 const setCookie = (res, token) =>
   res.cookie('vigil_rt', token, {
     httpOnly: true,
     secure:   useSecureCookie,
-    sameSite: useSecureCookie ? 'none' : 'lax',
+    sameSite: 'lax',
     maxAge:   7 * 24 * 60 * 60 * 1000,
   });
 
@@ -120,18 +143,34 @@ exports.login = async (req, res) => {
   }
 };
 
-// ── REFRESH ───────────────────────────────────────────────────────
+// ── REFRESH (with Origin check + single-use token rotation) ───────
 exports.refresh = async (req, res) => {
   try {
+    if (!isTrustedRequestOrigin(req)) {
+      return res.status(403).json({ error: 'Untrusted origin for refresh token' });
+    }
     const token = req.cookies?.vigil_rt;
     if (!token) return res.status(401).json({ error: 'No refresh token' });
 
     const decoded = jwt.verify(token, process.env.JWT_REFRESH_SECRET);
+    const oldHash = hashStr(token);
     const { rows } = await query(
-      'SELECT id FROM refresh_tokens WHERE token_hash=$1 AND expires_at > NOW()',
-      [hashStr(token)]
+      `DELETE FROM refresh_tokens
+       WHERE token_hash=$1 AND expires_at > NOW()
+       RETURNING id, user_id`,
+      [oldHash]
     );
-    if (!rows[0]) return res.status(401).json({ error: 'Refresh token invalid or expired' });
+    if (!rows[0]) {
+      return res.status(401).json({ error: 'Refresh token invalid, expired, or already rotated' });
+    }
+
+    const nextRefresh = signRefresh(decoded.userId);
+    await query(
+      `INSERT INTO refresh_tokens (user_id, token_hash, expires_at)
+       VALUES ($1, $2, NOW() + INTERVAL '7 days')`,
+      [decoded.userId, hashStr(nextRefresh)]
+    );
+    setCookie(res, nextRefresh);
 
     res.json({ accessToken: signAccess(decoded.userId) });
   } catch {
@@ -142,9 +181,12 @@ exports.refresh = async (req, res) => {
 // ── LOGOUT ────────────────────────────────────────────────────────
 exports.logout = async (req, res) => {
   try {
+    if (!isTrustedRequestOrigin(req)) {
+      return res.status(403).json({ error: 'Untrusted origin for logout' });
+    }
     const token = req.cookies?.vigil_rt;
     if (token) await query('DELETE FROM refresh_tokens WHERE token_hash=$1', [hashStr(token)]);
-    res.clearCookie('vigil_rt', { httpOnly: true, secure: useSecureCookie, sameSite: useSecureCookie ? 'none' : 'lax' });
+    res.clearCookie('vigil_rt', { httpOnly: true, secure: useSecureCookie, sameSite: 'lax' });
     res.json({ message: 'Logged out' });
   } catch {
     res.status(500).json({ error: 'Logout failed' });

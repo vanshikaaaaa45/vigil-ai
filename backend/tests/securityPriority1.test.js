@@ -21,6 +21,17 @@ function createMockRedis() {
       store.set(k, String(v));
       return 'OK';
     },
+    async eval(_script, _numKeys, rateKey, budgetKey, cooldownKey, rateLimit, dailyBudget, _cooldownSec, isAutomated) {
+      const curBudget = Number(store.get(budgetKey) || 0);
+      if (curBudget >= Number(dailyBudget)) return 'daily_budget_exceeded';
+      const curRate = Number(store.get(rateKey) || 0);
+      if (curRate >= Number(rateLimit)) return 'rate_limited';
+      if (String(isAutomated) === '1' && store.has(cooldownKey)) return 'service_cooldown';
+      store.set(rateKey, String(curRate + 1));
+      store.set(budgetKey, String(curBudget + 1));
+      if (String(isAutomated) === '1') store.set(cooldownKey, '1');
+      return 'allowed';
+    },
   };
 }
 

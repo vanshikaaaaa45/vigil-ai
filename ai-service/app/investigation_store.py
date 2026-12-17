@@ -2,12 +2,36 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from typing import Any, Callable, Optional
 from uuid import UUID
 
 from app.db import get_db_conn
 from app.telemetry_repo import _json_safe, _serialize_rows, embed_text, format_pgvector
+
+
+def build_canonical_proposal(
+    *,
+    investigation_id: str,
+    user_id: str,
+    action_type: str,
+    target_id: str,
+    payload: dict[str, Any],
+    proposal_version: int = 1,
+) -> tuple[dict[str, Any], str]:
+    """Build deterministic canonical proposal dict and SHA-256 hash."""
+    canonical = {
+        "investigation_id": str(investigation_id),
+        "user_id": str(user_id),
+        "action_type": str(action_type),
+        "target_id": str(target_id or ""),
+        "payload": _json_safe(payload or {}),
+        "proposal_version": int(proposal_version),
+    }
+    serialized = json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    digest = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+    return canonical, digest
 
 
 def _valid_uuid_or_none(value: Optional[str]) -> Optional[str]:
@@ -77,6 +101,17 @@ class InvestigationStore:
         incomplete: bool = False,
         budget_exhausted: bool = False,
     ) -> Optional[dict[str, Any]]:
+        canonical_prop = None
+        prop_hash = None
+        if proposed_action is not None:
+            canonical_prop, prop_hash = build_canonical_proposal(
+                investigation_id=investigation_id,
+                user_id=user_id,
+                action_type=str(proposed_action.get("action_type") or ""),
+                target_id=str(proposed_action.get("target_id") or ""),
+                payload=proposed_action.get("payload") or {},
+                proposal_version=1,
+            )
         with self._conn_factory() as conn:
             with conn.cursor() as cur:
                 cur.execute(
@@ -97,7 +132,10 @@ class InvestigationStore:
                         diagnosis_mode = %s,
                         fallback_reason = %s,
                         incomplete = %s,
-                        budget_exhausted = %s
+                        budget_exhausted = %s,
+                        proposal_version = 1,
+                        proposal_hash = %s,
+                        canonical_proposal = %s::jsonb
                     WHERE id = %s AND user_id = %s
                     RETURNING *
                     """,
@@ -118,6 +156,8 @@ class InvestigationStore:
                         fallback_reason,
                         bool(incomplete),
                         bool(budget_exhausted),
+                        prop_hash,
+                        json.dumps(canonical_prop) if canonical_prop is not None else None,
                         investigation_id,
                         user_id,
                     ),

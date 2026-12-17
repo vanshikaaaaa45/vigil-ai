@@ -123,13 +123,17 @@ Time: ${new Date().toUTCString()}</code>
     `),
   });
 
+const { safeHttpRequest } = require('../utils/ssrfGuard');
+
 // ── Slack alerts ──────────────────────────────────────────────────
 const sendSlack = async (webhookUrl, text, emoji = ':red_circle:') => {
   if (!webhookUrl) return;
   try {
-    const axios = require('axios');
-    await axios.post(webhookUrl, {
-      text: `${emoji} *VIGIL* — ${text}`,
+    await safeHttpRequest(webhookUrl, {
+      method: 'POST',
+      data: { text: `${emoji} *VIGIL* — ${text}` },
+      timeout: 5000,
+      maxContentLength: 64 * 1024,
     });
   } catch (e) {
     console.error('Slack send failed:', e.message);
@@ -141,20 +145,24 @@ const sendSlack = async (webhookUrl, text, emoji = ':red_circle:') => {
 const sendDiscord = async (webhookUrl, rule, count) => {
   if (!webhookUrl) return;
   try {
-    const axios = require('axios');
-    await axios.post(webhookUrl, {
-      embeds: [{
-        title:       `⚠️ Alert fired: ${rule.name}`,
-        description: `**${count}** ${rule.level?.toUpperCase() || 'ANY'} events in ${rule.window_seconds / 60} min`,
-        color:       15158332,   // red: #E74C3C
-        fields: [
-          { name: 'Threshold', value: String(rule.threshold), inline: true },
-          { name: 'Actual',    value: String(count),          inline: true },
-          { name: 'Service',   value: rule.service || 'all',  inline: true },
-        ],
-        footer:    { text: 'VIGIL Alert Engine' },
-        timestamp: new Date().toISOString(),
-      }],
+    await safeHttpRequest(webhookUrl, {
+      method: 'POST',
+      data: {
+        embeds: [{
+          title:       `⚠️ Alert fired: ${rule.name}`,
+          description: `**${count}** ${rule.level?.toUpperCase() || 'ANY'} events in ${rule.window_seconds / 60} min`,
+          color:       15158332,   // red: #E74C3C
+          fields: [
+            { name: 'Threshold', value: String(rule.threshold), inline: true },
+            { name: 'Actual',    value: String(count),          inline: true },
+            { name: 'Service',   value: rule.service || 'all',  inline: true },
+          ],
+          footer:    { text: 'VIGIL Alert Engine' },
+          timestamp: new Date().toISOString(),
+        }],
+      },
+      timeout: 5000,
+      maxContentLength: 64 * 1024,
     });
   } catch (e) {
     console.error('Discord send failed:', e.message);

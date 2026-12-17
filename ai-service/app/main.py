@@ -1,6 +1,9 @@
 """FastAPI entrypoint for VIGIL-AI Agentic Incident Investigation service."""
 
+import asyncio
+from contextlib import asynccontextmanager, suppress
 import hmac
+import logging
 from typing import Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, status
@@ -12,8 +15,37 @@ from app.config import get_settings, validate_production_secret
 from app.db import check_db_health
 from app.mcp_client import get_mcp_client
 
+logger = logging.getLogger("vigil.ai.main")
 settings = get_settings()
 validate_production_secret(settings)
+
+
+async def _recovery_loop(stop_event: asyncio.Event) -> None:
+    """Periodically reconcile interrupted executions after DB connectivity is up."""
+    while not stop_event.is_set():
+        try:
+            db_ok, _ = check_db_health()
+            if db_ok:
+                await get_runner().recover_interrupted_executions(limit=20)
+        except Exception as exc:
+            logger.warning("Background execution recovery pass failed: %s", exc)
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=30.0)
+        except asyncio.TimeoutError:
+            continue
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    stop_event = asyncio.Event()
+    task = asyncio.create_task(_recovery_loop(stop_event))
+    try:
+        yield
+    finally:
+        stop_event.set()
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
 
 
 def verify_internal_secret(
@@ -31,6 +63,7 @@ app = FastAPI(
     title="VIGIL-AI Incident Investigation Service",
     description="LangGraph + MCP + pgvector autonomous root-cause investigation service for VIGIL.",
     version="0.1.0",
+    lifespan=lifespan,
 )
 
 

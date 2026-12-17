@@ -31,6 +31,8 @@ class ActionExecutor:
         investigation_id: str,
         proposed_action: dict[str, Any],
         execution_key: Optional[str] = None,
+        proposal_hash: Optional[str] = None,
+        proposal_version: int = 1,
     ) -> dict[str, Any]:
         """Dispatch an approved remediation action and return an audit record."""
         action_type = str(proposed_action.get("action_type") or "escalate_incident_report")
@@ -55,6 +57,8 @@ class ActionExecutor:
             "user_id": user_id,
             "investigation_id": investigation_id,
             "execution_key": execution_key,
+            "proposal_hash": proposal_hash,
+            "proposal_version": proposal_version,
             "action_type": action_type,
             "target_id": proposed_action.get("target_id", ""),
             "target_label": proposed_action.get("target_label", ""),

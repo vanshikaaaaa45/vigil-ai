@@ -186,27 +186,138 @@ test('real Postgres & Redis: trigger storm dedupe, ownership check, and demo gat
     // Altered target_id -> 409
     assert.equal((await callCb({ user_id: userA, investigation_id: invApproved, action_type: 'create_maintenance_window', target_id: monB })).statusCode, 409);
 
-    // Valid execution -> 200, then repeat -> 409
-    const firstExec = await callCb({
+    // Altered payload -> 409
+    assert.equal((await callCb({
       user_id: userA,
       investigation_id: invApproved,
       execution_key: 'exec-key-1',
       action_type: 'create_maintenance_window',
       target_id: monA,
-      payload: { monitor_id: monA, duration_minutes: 15 },
-    });
-    assert.equal(firstExec.statusCode, 200);
-    const repeatExec = await callCb({
-      user_id: userA,
-      investigation_id: invApproved,
-      execution_key: 'exec-key-1',
-      action_type: 'create_maintenance_window',
-      target_id: monA,
-      payload: { monitor_id: monA, duration_minutes: 15 },
-    });
-    assert.equal(repeatExec.statusCode, 409);
+      payload: { monitor_id: monA, duration_minutes: 999 },
+    })).statusCode, 409);
 
-    // 5) Monitor chart IDOR check: User A cannot read User B's monitor chart
+    // Altered proposal_hash -> 409
+    assert.equal((await callCb({
+      user_id: userA,
+      investigation_id: invApproved,
+      execution_key: 'exec-key-1',
+      proposal_hash: '0'.repeat(64),
+      action_type: 'create_maintenance_window',
+      target_id: monA,
+      payload: { monitor_id: monA },
+    })).statusCode, 409);
+
+    // 10 simultaneous callbacks on real Postgres -> exactly 1 wins (200), 9 get 409
+    const concurrentResults = await Promise.all(
+      Array.from({ length: 10 }, () =>
+        callCb({
+          user_id: userA,
+          investigation_id: invApproved,
+          execution_key: 'exec-key-1',
+          action_type: 'create_maintenance_window',
+          target_id: monA,
+          payload: { monitor_id: monA },
+        })
+      )
+    );
+    const wins = concurrentResults.filter((r) => r.statusCode === 200);
+    const conflicts = concurrentResults.filter((r) => r.statusCode === 409);
+    assert.equal(wins.length, 1);
+    assert.equal(conflicts.length, 9);
+
+    // 5) Real relay replay with local HTTP mock receiver
+    const http = require('http');
+    const received = [];
+    const mockSrv = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (c) => { body += c; });
+      req.on('end', () => {
+        received.push({ headers: req.headers, body: JSON.parse(body || '{}') });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{"ok":true}');
+      });
+    });
+    await new Promise((resolve) => mockSrv.listen(0, '127.0.0.1', resolve));
+    const port = mockSrv.address().port;
+    const prevAllowLocal = process.env.ALLOW_LOCAL_MONITOR_URLS;
+    process.env.ALLOW_LOCAL_MONITOR_URLS = 'true';
+    try {
+      const chId = crypto.randomUUID();
+      const lisId = crypto.randomUUID();
+      const evId = crypto.randomUUID();
+      const invRelay = crypto.randomUUID();
+      await pool.query(
+        'INSERT INTO relay_channels (id, user_id, name, slug) VALUES ($1, $2, $3, $4)',
+        [chId, userA, 'Mock Hook Channel', `ch-${chId.slice(0, 8)}`]
+      );
+      await pool.query(
+        'INSERT INTO relay_listeners (id, channel_id, name, url, is_active) VALUES ($1, $2, $3, $4, TRUE)',
+        [lisId, chId, 'Mock Receiver', `http://127.0.0.1:${port}/hook`]
+      );
+      await pool.query(
+        "INSERT INTO relay_events (id, channel_id, event_type, payload) VALUES ($1, $2, 'order.failed', $3::jsonb)",
+        [evId, chId, JSON.stringify({ order: 77 })]
+      );
+      await pool.query(
+        "INSERT INTO relay_deliveries (event_id, listener_id, status, attempts, http_status) VALUES ($1, $2, 'failed', 1, 502)",
+        [evId, lisId]
+      );
+      await pool.query(
+        `INSERT INTO ai_investigations (id, user_id, thread_id, trigger_type, service_name, title, status, execution_key, proposed_action)
+         VALUES ($1, $2, $3, 'relay_failed', 'orders', 'Relay fail', 'approved', 'exec-relay-1', $4::jsonb)`,
+        [
+          invRelay,
+          userA,
+          `thr-${invRelay.slice(0, 8)}`,
+          JSON.stringify({ action_type: 'replay_relay_deliveries', target_id: evId, payload: { event_ids: [evId] } }),
+        ]
+      );
+
+      const relayRes = await callCb({
+        user_id: userA,
+        investigation_id: invRelay,
+        execution_key: 'exec-relay-1',
+        action_type: 'replay_relay_deliveries',
+        target_id: evId,
+        payload: { event_ids: [evId] },
+      });
+      assert.equal(relayRes.statusCode, 200);
+      assert.equal(relayRes.body.deliveries_recovered, 1);
+      assert.equal(received.length, 1);
+      assert.equal(received[0].body.order, 77);
+      assert.ok(String(received[0].headers['x-vigil-signature'] || '').startsWith('sha256='));
+    } finally {
+      if (prevAllowLocal === undefined) delete process.env.ALLOW_LOCAL_MONITOR_URLS;
+      else process.env.ALLOW_LOCAL_MONITOR_URLS = prevAllowLocal;
+      mockSrv.close();
+    }
+
+    // 6) Truthful escalation: no destination configured -> 422
+    const invEsc = crypto.randomUUID();
+    await pool.query(
+      `INSERT INTO ai_investigations (id, user_id, thread_id, trigger_type, service_name, title, status, execution_key, proposed_action)
+       VALUES ($1, $2, $3, 'manual', 'svc-esc', 'Escalate test', 'approved', 'exec-esc-1', $4::jsonb)`,
+      [
+        invEsc,
+        userA,
+        `thr-${invEsc.slice(0, 8)}`,
+        JSON.stringify({ action_type: 'escalate_incident_report', target_id: invEsc, payload: { service_name: 'svc-esc' } }),
+      ]
+    );
+    const prevSmtp = process.env.SMTP_HOST;
+    delete process.env.SMTP_HOST;
+    const escRes = await callCb({
+      user_id: userA,
+      investigation_id: invEsc,
+      execution_key: 'exec-esc-1',
+      action_type: 'escalate_incident_report',
+      target_id: invEsc,
+      payload: { service_name: 'svc-esc' },
+    });
+    if (prevSmtp !== undefined) process.env.SMTP_HOST = prevSmtp;
+    assert.equal(escRes.statusCode, 422);
+
+    // 7) Monitor chart IDOR check: User A cannot read User B's monitor chart
     const monitorsCtrl = require('../controllers/monitors');
     const chartRes = mockRes();
     await monitorsCtrl.chartData({ user: { id: userA }, params: { id: monB } }, chartRes);

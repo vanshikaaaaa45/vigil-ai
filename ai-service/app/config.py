@@ -37,6 +37,12 @@ class Settings(BaseSettings):
     agent_max_steps: int = 6
     agent_max_tokens: int = 12000
     agent_timeout_seconds: float = 30.0
+    agent_max_tool_calls_per_turn: int = 3
+    agent_max_cumulative_tool_calls: int = 10
+    agent_max_calls_per_tool: int = 3
+    agent_tool_timeout_seconds: float = 5.0
+    agent_max_tool_output_bytes: int = 4000
+    agent_max_cumulative_output_bytes: int = 20000
 
     # Episodic memory embedding backend: "hash" | "minilm"
     embedding_backend: str = "hash"

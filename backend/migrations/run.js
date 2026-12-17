@@ -3,10 +3,15 @@ const fs   = require('fs');
 const path = require('path');
 const { pool } = require('../config/db');
 
+const MIGRATION_LOCK_ID = 884210;
+
 async function run() {
   const client = await pool.connect();
+  let locked = false;
   try {
-    // Create tracking table
+    await client.query('SELECT pg_advisory_lock($1)', [MIGRATION_LOCK_ID]);
+    locked = true;
+
     await client.query(`
       CREATE TABLE IF NOT EXISTS _migrations (
         id       SERIAL PRIMARY KEY,
@@ -28,9 +33,16 @@ async function run() {
       }
       console.log(`  run   ${file}`);
       const sql = fs.readFileSync(path.join(dir, file), 'utf8');
-      await client.query(sql);
-      await client.query('INSERT INTO _migrations (filename) VALUES ($1)', [file]);
-      console.log(`  done  ${file}`);
+      await client.query('BEGIN');
+      try {
+        await client.query(sql);
+        await client.query('INSERT INTO _migrations (filename) VALUES ($1)', [file]);
+        await client.query('COMMIT');
+        console.log(`  done  ${file}`);
+      } catch (innerErr) {
+        await client.query('ROLLBACK').catch(() => {});
+        throw innerErr;
+      }
     }
 
     console.log('\n✅ All migrations complete\n');
@@ -38,6 +50,9 @@ async function run() {
     console.error('\n❌ Migration failed:', err.message);
     process.exit(1);
   } finally {
+    if (locked) {
+      await client.query('SELECT pg_advisory_unlock($1)', [MIGRATION_LOCK_ID]).catch(() => {});
+    }
     client.release();
     await pool.end();
   }

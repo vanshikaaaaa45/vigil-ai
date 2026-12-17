@@ -259,7 +259,12 @@ def aggregate_mode(records: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-async def main_async(live_groq: bool, runs_per_mode: int = 3) -> dict[str, Any]:
+async def main_async(
+    live_groq: bool,
+    runs_per_mode: int = 3,
+    live_delay_s: float = 0.0,
+    live_limit: Optional[int] = None,
+) -> dict[str, Any]:
     base_modes = ["heuristic", "pipeline+scripted_llm", "agent+scripted_llm"]
     settings = get_settings()
     has_groq = bool(settings.groq_api_key.strip())
@@ -286,13 +291,16 @@ async def main_async(live_groq: bool, runs_per_mode: int = 3) -> dict[str, Any]:
     }
 
     if live_groq and has_groq:
+        live_scenarios = SCENARIOS[:live_limit] if live_limit else SCENARIOS
         for mode_name in ["pipeline+groq", "agent+groq"]:
             mode_records = []
             for _run_idx in range(runs_per_mode):
-                for sc in SCENARIOS:
+                for sc in live_scenarios:
                     rec = await run_single(sc, mode_name, enable_memory=True, live_settings=settings)
                     mode_records.append(rec)
                     all_records.append(rec)
+                    if live_delay_s > 0:
+                        await asyncio.sleep(live_delay_s)
             summary[mode_name] = {"status": "EXECUTED_REAL_SERVICE", **aggregate_mode(mode_records)}
     else:
         for mode_name in ["pipeline+groq", "agent+groq"]:
@@ -353,8 +361,17 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Run VIGIL-AI 20-scenario evaluation")
     parser.add_argument("--live-groq", action="store_true", help="Also run live Groq LLM modes")
     parser.add_argument("--runs", type=int, default=3, help="Runs per scenario per mode")
+    parser.add_argument("--delay", type=float, default=0.0, help="Delay in seconds between live Groq calls")
+    parser.add_argument("--limit", type=int, default=None, help="Optional max scenarios for live Groq")
     args = parser.parse_args()
-    result = asyncio.run(main_async(live_groq=args.live_groq, runs_per_mode=args.runs))
+    result = asyncio.run(
+        main_async(
+            live_groq=args.live_groq,
+            runs_per_mode=args.runs,
+            live_delay_s=args.delay,
+            live_limit=args.limit,
+        )
+    )
     print(json.dumps(result["summary"], indent=2))
     print("Recurrence ablation:", json.dumps(result["recurrence_memory_ablation"]))
 

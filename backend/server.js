@@ -19,17 +19,21 @@ const server = http.createServer(app);
 const isProd = process.env.NODE_ENV === 'production';
 
 // ── Allowed CORS origins ───────────────────────────────────────────
+const extraOrigins = (process.env.ALLOWED_ORIGINS || '')
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean);
+
 const ALLOWED_ORIGINS = [
   process.env.FRONTEND_URL,
   process.env.FRONTEND_URL_PREVIEW,
-  'http://localhost:5173',
-  'http://localhost:4173',
+  ...extraOrigins,
+  ...(isProd ? [] : ['http://localhost:5173', 'http://localhost:4173']),
 ].filter(Boolean);
 
 const isAllowedOrigin = (origin) => {
-  if (!origin) return true;                          // curl / mobile / Postman
-  if (ALLOWED_ORIGINS.includes(origin)) return true; // exact match
-  if (origin.endsWith('.vercel.app')) return true;   // Vercel preview URLs
+  if (!origin) return true;                          // non-browser API clients (curl / SDK)
+  if (ALLOWED_ORIGINS.includes(origin)) return true; // exact trusted origin match only
   return false;
 };
 

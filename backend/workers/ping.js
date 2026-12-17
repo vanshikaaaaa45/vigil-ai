@@ -1,9 +1,8 @@
 const { Queue, Worker } = require('bullmq');
-const axios = require('axios');
 const { query } = require('../config/db');
 const { createRedisConnection } = require('../config/redis');
 const { sendMonitorDown, sendMonitorUp, sendMonitorSlow, sendSlack } = require('../services/email');
-const { assertSafeOutboundUrl } = require('../utils/ssrfGuard');
+const { safeHttpRequest } = require('../utils/ssrfGuard');
 
 const QUEUE = 'monitor-pings';
 const qConn = createRedisConnection();
@@ -81,12 +80,9 @@ const worker = new Worker(
 
     const t0 = Date.now();
     try {
-      const safeUrl = await assertSafeOutboundUrl(monitor.url);
-      const resp = await axios({
+      const resp = await safeHttpRequest(monitor.url, {
         method:           monitor.method || 'GET',
-        url:              safeUrl,
         timeout:          monitor.timeout_ms || 5000,
-        maxRedirects:     0,
         maxContentLength: 2 * 1024 * 1024,
         validateStatus:   () => true,
         responseType:     'text',   // get body as text for assertion check

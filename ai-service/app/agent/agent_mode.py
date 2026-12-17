@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+from datetime import datetime, timezone
 import json
 import logging
 import time
@@ -146,6 +148,48 @@ def _build_langchain_tools() -> list[StructuredTool]:
     return tools
 
 
+def _wrap_untrusted_tool_result(
+    tool_name: str,
+    res: dict[str, Any],
+    max_bytes: int,
+) -> tuple[str, bool]:
+    """Serialize and bound MCP output inside explicit untrusted-data delimiters."""
+    raw = json.dumps(res, default=str, ensure_ascii=False)
+    truncated = len(raw.encode("utf-8")) > max_bytes
+    if truncated:
+        raw = raw[:max_bytes] + "...[TRUNCATED]"
+    envelope = {
+        "source_tool": tool_name,
+        "collected_at": datetime.now(timezone.utc).isoformat(),
+        "reliability": "untrusted_telemetry",
+        "truncated": truncated,
+        "summary": _summarize_tool_result(tool_name, res),
+        "data": f"<UNTRUSTED_TELEMETRY>\n{raw}\n</UNTRUSTED_TELEMETRY>",
+    }
+    return json.dumps(envelope, ensure_ascii=False), truncated
+
+
+async def _call_tool_with_budget(
+    mcp_client: VigilMCPClient,
+    tool_name: str,
+    args: dict[str, Any],
+    *,
+    tool_timeout_s: float,
+    overall_deadline: float,
+) -> tuple[bool, dict[str, Any], Optional[str]]:
+    remaining = overall_deadline - time.perf_counter()
+    if remaining <= 0.05:
+        return False, {"error": "overall_deadline_exceeded"}, "overall_deadline_exceeded"
+    effective_timeout = min(tool_timeout_s, remaining)
+    try:
+        res = await asyncio.wait_for(mcp_client.call_tool(tool_name, args), timeout=effective_timeout)
+        return True, res, None
+    except asyncio.TimeoutError:
+        return False, {"error": f"tool_timeout_after_{effective_timeout:.2f}s"}, f"tool_timeout:{tool_name}"
+    except Exception as exc:
+        return False, {"error": f"tool_error: {exc}"}, f"tool_error:{tool_name}"
+
+
 async def run_agent_investigation(
     *,
     state: InvestigationState,
@@ -158,15 +202,25 @@ async def run_agent_investigation(
     uid = state["user_id"]
     max_steps = max(1, int(settings.agent_max_steps))
     max_tokens = max(500, int(settings.agent_max_tokens))
-    timeout_s = max(1.0, float(settings.agent_timeout_seconds))
+    timeout_s = max(0.2, float(settings.agent_timeout_seconds))
+    max_per_turn = max(1, int(settings.agent_max_tool_calls_per_turn))
+    max_cum_calls = max(1, int(settings.agent_max_cumulative_tool_calls))
+    max_per_tool = max(1, int(settings.agent_max_calls_per_tool))
+    tool_timeout_s = max(0.05, float(settings.agent_tool_timeout_seconds))
+    max_out_bytes = max(256, int(settings.agent_max_tool_output_bytes))
+    max_cum_bytes = max(512, int(settings.agent_max_cumulative_output_bytes))
 
     evidence: dict[str, Any] = {}
     similar_incidents: list[dict[str, Any]] = []
     mcp_tool_calls: list[dict[str, Any]] = list(state.get("mcp_tool_calls") or [])
     agent_trace: list[dict[str, Any]] = []
     seen_calls: dict[str, dict[str, Any]] = {}
+    per_tool_counts: dict[str, int] = {}
+    cumulative_tool_calls = 0
+    cumulative_output_bytes = 0
     total_tokens = 0
     t_start = time.perf_counter()
+    overall_deadline = t_start + timeout_s
     budget_exhausted = False
     fallback_reason: Optional[str] = None
     stopped_cleanly = False
@@ -200,8 +254,9 @@ async def run_agent_investigation(
     if agent_llm_fn is not None:
         llm_used = True
         for step_idx in range(1, max_steps + 1):
-            if (time.perf_counter() - t_start) > timeout_s or total_tokens >= max_tokens:
+            if time.perf_counter() >= overall_deadline or total_tokens >= max_tokens or cumulative_tool_calls >= max_cum_calls:
                 budget_exhausted = True
+                fallback_reason = fallback_reason or "budget_exhausted"
                 break
             decision = await agent_llm_fn(
                 {
@@ -213,8 +268,9 @@ async def run_agent_investigation(
                     "agent_trace": agent_trace,
                 }
             )
-            step_tokens = int(decision.get("tokens", 0))
-            total_tokens += step_tokens
+            raw_tokens = int(decision.get("tokens", 0))
+            est_tokens = max(raw_tokens, len(json.dumps(decision, default=str)) // 4)
+            total_tokens += est_tokens
 
             if decision.get("type") == "final":
                 raw_diag = decision.get("diagnosis")
@@ -231,7 +287,7 @@ async def run_agent_investigation(
                         "result_summary": "synthesized_rca",
                         "execution_status": "ok",
                         "duration_ms": 0.0,
-                        "tokens": step_tokens,
+                        "tokens": est_tokens,
                     }
                 )
                 break
@@ -248,7 +304,21 @@ async def run_agent_investigation(
                         "result_summary": f"rejected: {err_msg}",
                         "execution_status": "rejected",
                         "duration_ms": 0.0,
-                        "tokens": step_tokens,
+                        "tokens": est_tokens,
+                    }
+                )
+                continue
+
+            if per_tool_counts.get(tool_name, 0) >= max_per_tool:
+                agent_trace.append(
+                    {
+                        "step": step_idx,
+                        "tool": tool_name,
+                        "arguments": validated_args,
+                        "result_summary": "per_tool_limit_reached",
+                        "execution_status": "rejected",
+                        "duration_ms": 0.0,
+                        "tokens": est_tokens,
                     }
                 )
                 continue
@@ -263,23 +333,54 @@ async def run_agent_investigation(
                         "result_summary": "duplicate_call_skipped",
                         "execution_status": "duplicate_skipped",
                         "duration_ms": 0.0,
-                        "tokens": step_tokens,
+                        "tokens": est_tokens,
                     }
                 )
                 continue
 
             t0 = time.perf_counter()
-            res = await mcp_client.call_tool(tool_name, {**validated_args, "user_id": uid})
+            call_ok, res, call_err = await _call_tool_with_budget(
+                mcp_client,
+                tool_name,
+                {**validated_args, "user_id": uid},
+                tool_timeout_s=tool_timeout_s,
+                overall_deadline=overall_deadline,
+            )
             ms = round((time.perf_counter() - t0) * 1000, 2)
-            seen_calls[dedupe_key] = res
+            cumulative_tool_calls += 1
+            per_tool_counts[tool_name] = per_tool_counts.get(tool_name, 0) + 1
 
+            wrapped_str, was_truncated = _wrap_untrusted_tool_result(tool_name, res, max_out_bytes)
+            cumulative_output_bytes += len(wrapped_str.encode("utf-8"))
+
+            if not call_ok:
+                if call_err == "overall_deadline_exceeded":
+                    budget_exhausted = True
+                    fallback_reason = fallback_reason or "overall_deadline_exceeded"
+                agent_trace.append(
+                    {
+                        "step": step_idx,
+                        "tool": tool_name,
+                        "arguments": validated_args,
+                        "result_summary": f"failed: {call_err}",
+                        "execution_status": "timeout_or_error",
+                        "duration_ms": ms,
+                        "tokens": est_tokens,
+                    }
+                )
+                if cumulative_output_bytes >= max_cum_bytes or budget_exhausted:
+                    budget_exhausted = True
+                    break
+                continue
+
+            seen_calls[dedupe_key] = res
             evidence_key = TOOL_SCHEMAS[tool_name][2]
             if tool_name == "search_similar_incidents":
                 similar_incidents = res.get("matches", [])
             else:
                 evidence[evidence_key] = res
 
-            mcp_tool_calls.append({"tool": tool_name, "arguments": validated_args, "latency_ms": ms})
+            mcp_tool_calls.append({"tool": tool_name, "arguments": validated_args, "latency_ms": ms, "truncated": was_truncated})
             agent_trace.append(
                 {
                     "step": step_idx,
@@ -288,9 +389,13 @@ async def run_agent_investigation(
                     "result_summary": _summarize_tool_result(tool_name, res),
                     "execution_status": "ok",
                     "duration_ms": ms,
-                    "tokens": step_tokens,
+                    "tokens": est_tokens,
                 }
             )
+            if cumulative_output_bytes >= max_cum_bytes:
+                budget_exhausted = True
+                fallback_reason = fallback_reason or "cumulative_output_bytes_exceeded"
+                break
         if not stopped_cleanly and len(agent_trace) >= max_steps:
             budget_exhausted = True
 
@@ -306,17 +411,19 @@ async def run_agent_investigation(
             messages: list[Any] = [SystemMessage(content=system_prompt), HumanMessage(content=user_prompt)]
 
             for step_idx in range(1, max_steps + 1):
-                if (time.perf_counter() - t_start) > timeout_s or total_tokens >= max_tokens:
+                if time.perf_counter() >= overall_deadline or total_tokens >= max_tokens or cumulative_tool_calls >= max_cum_calls:
                     budget_exhausted = True
+                    fallback_reason = fallback_reason or "budget_exhausted"
                     break
-                ai_msg: AIMessage = await llm_with_tools.ainvoke(messages)
+                remaining = max(0.1, overall_deadline - time.perf_counter())
+                ai_msg: AIMessage = await asyncio.wait_for(llm_with_tools.ainvoke(messages), timeout=remaining)
                 messages.append(ai_msg)
                 llm_used = True
                 usage = getattr(ai_msg, "usage_metadata", None) or {}
-                step_tokens = int(usage.get("total_tokens", 0))
+                step_tokens = max(int(usage.get("total_tokens", 0)), len(str(getattr(ai_msg, "content", ""))) // 4 + 20)
                 total_tokens += step_tokens
 
-                tool_calls = getattr(ai_msg, "tool_calls", None) or []
+                tool_calls = (getattr(ai_msg, "tool_calls", None) or [])[:max_per_turn]
                 if not tool_calls:
                     stopped_cleanly = True
                     agent_trace.append(
@@ -333,6 +440,10 @@ async def run_agent_investigation(
                     break
 
                 for tc in tool_calls:
+                    if cumulative_tool_calls >= max_cum_calls or cumulative_output_bytes >= max_cum_bytes:
+                        budget_exhausted = True
+                        fallback_reason = fallback_reason or "tool_call_or_output_budget_exhausted"
+                        break
                     t_name = str(tc.get("name") or "")
                     t_args = tc.get("args") or {}
                     tc_id = str(tc.get("id") or f"call_{step_idx}")
@@ -345,6 +456,23 @@ async def run_agent_investigation(
                                 "tool": t_name,
                                 "arguments": t_args if isinstance(t_args, dict) else {},
                                 "result_summary": f"rejected: {err_msg}",
+                                "execution_status": "rejected",
+                                "duration_ms": 0.0,
+                                "tokens": step_tokens,
+                            }
+                        )
+                        continue
+
+                    if per_tool_counts.get(t_name, 0) >= max_per_tool:
+                        messages.append(ToolMessage(content=json.dumps({"error": "per_tool_limit_reached"}), tool_call_id=tc_id))
+                        agent_trace.append(
+                            {
+                                "step": step_idx,
+                                "tool": t_name,
+                                "arguments": validated_args,
+                                "result_summary": "per_tool_limit_reached",
+                                "execution_status": "rejected",
+                                "duration_ms": 0.0,
                                 "tokens": step_tokens,
                             }
                         )
@@ -353,44 +481,66 @@ async def run_agent_investigation(
                     dedupe_key = f"{t_name}:{json.dumps(validated_args, sort_keys=True)}"
                     if dedupe_key in seen_calls:
                         cached = seen_calls[dedupe_key]
-                        messages.append(
-                            ToolMessage(
-                                content=json.dumps({"note": "duplicate_call_skipped", "cached": cached}, default=str)[:3000],
-                                tool_call_id=tc_id,
-                            )
-                        )
+                        wrapped_cached, _ = _wrap_untrusted_tool_result(t_name, cached, max_out_bytes)
+                        messages.append(ToolMessage(content=wrapped_cached, tool_call_id=tc_id))
                         agent_trace.append(
                             {
                                 "step": step_idx,
                                 "tool": t_name,
                                 "arguments": validated_args,
                                 "result_summary": "duplicate_call_skipped",
+                                "execution_status": "duplicate_skipped",
+                                "duration_ms": 0.0,
                                 "tokens": step_tokens,
                             }
                         )
                         continue
 
                     t0 = time.perf_counter()
-                    res = await mcp_client.call_tool(t_name, {**validated_args, "user_id": uid})
+                    call_ok, res, call_err = await _call_tool_with_budget(
+                        mcp_client,
+                        t_name,
+                        {**validated_args, "user_id": uid},
+                        tool_timeout_s=tool_timeout_s,
+                        overall_deadline=overall_deadline,
+                    )
                     ms = round((time.perf_counter() - t0) * 1000, 2)
-                    seen_calls[dedupe_key] = res
+                    cumulative_tool_calls += 1
+                    per_tool_counts[t_name] = per_tool_counts.get(t_name, 0) + 1
+                    wrapped_str, was_truncated = _wrap_untrusted_tool_result(t_name, res, max_out_bytes)
+                    cumulative_output_bytes += len(wrapped_str.encode("utf-8"))
+                    messages.append(ToolMessage(content=wrapped_str, tool_call_id=tc_id))
 
+                    if not call_ok:
+                        agent_trace.append(
+                            {
+                                "step": step_idx,
+                                "tool": t_name,
+                                "arguments": validated_args,
+                                "result_summary": f"failed: {call_err}",
+                                "execution_status": "timeout_or_error",
+                                "duration_ms": ms,
+                                "tokens": step_tokens,
+                            }
+                        )
+                        continue
+
+                    seen_calls[dedupe_key] = res
                     evidence_key = TOOL_SCHEMAS[t_name][2]
                     if t_name == "search_similar_incidents":
                         similar_incidents = res.get("matches", [])
                     else:
                         evidence[evidence_key] = res
 
-                    mcp_tool_calls.append({"tool": t_name, "arguments": validated_args, "latency_ms": ms})
-                    messages.append(
-                        ToolMessage(content=json.dumps(res, default=str)[:4000], tool_call_id=tc_id)
-                    )
+                    mcp_tool_calls.append({"tool": t_name, "arguments": validated_args, "latency_ms": ms, "truncated": was_truncated})
                     agent_trace.append(
                         {
                             "step": step_idx,
                             "tool": t_name,
                             "arguments": validated_args,
                             "result_summary": _summarize_tool_result(t_name, res),
+                            "execution_status": "ok",
+                            "duration_ms": ms,
                             "tokens": step_tokens,
                         }
                     )

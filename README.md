@@ -85,16 +85,19 @@ BASE_URL=http://localhost:5001 ./scripts/smoke_prod.sh
 
 ---
 
-## Evaluation Results (20 Scenarios × 3 Runs)
+## Evaluation Results
 
-Deterministic, non-LLM-judge scoring across 20 scenarios (12 standard, 4 noisy/insufficient-evidence, 4 recurrence) in [ai-service/eval/](file:///Users/vanshikachauhan/Desktop/AI_ENGINEER/VIGIL-UPDATED/ai-service/eval/run_eval.py):
+Deterministic, non-LLM-judge scoring across 20 scenarios (12 standard, 4 noisy/insufficient-evidence, 4 recurrence) in [ai-service/eval/](ai-service/eval/run_eval.py):
 
 | Mode | Status | Root-Cause Top-1 | Action Correct | Blast Precision / Recall | Avg Tool Calls | Avg Latency | Avg Tokens |
 |---|---|---:|---:|---:|---:|---:|---:|
-| `heuristic` | `EXECUTED_HEURISTIC` | 90.00% | 100.00% | 100.00% / 100.00% | 6.0 | 3.95 ms | 0 |
-| `pipeline+scripted_llm` | `EXECUTED_MOCK` | 100.00% | 100.00% | 100.00% / 100.00% | 6.0 | 3.81 ms | 0 |
-| `agent+scripted_llm` | `EXECUTED_MOCK` | 90.00% | 100.00% | 100.00% / 100.00% | 3.2 | 4.20 ms | 513 |
-| `pipeline+groq` / `agent+groq` | `NOT RUN` | — | — | — | — | — | — |
+| `heuristic` (20 scenarios) | `EXECUTED_HEURISTIC` | 90.00% | 100.00% | 100.00% / 100.00% | 6.0 | 1.78 ms | 0 |
+| `pipeline+scripted_llm` (20 scenarios) | `EXECUTED_MOCK` | 100.00% | 100.00% | 100.00% / 100.00% | 6.0 | 1.68 ms | 0 |
+| `agent+scripted_llm` (20 scenarios) | `EXECUTED_MOCK` | 90.00% | 100.00% | 100.00% / 100.00% | 3.2 | 1.88 ms | 619.5 |
+| `pipeline+groq` (6 scenarios) | `EXECUTED_REAL_SERVICE` | 83.33% | 66.67% | 69.45% / 75.00% | 6.0 | 1739.17 ms | 0 |
+| `agent+groq` (6 scenarios*) | `EXECUTED_REAL_SERVICE` | 100.00% | 33.33% | 100.00% / 91.67% | 1.83 | 15909.95 ms | 2053.3 |
+
+*\*Note: On `agent+groq`, the last 3 scenarios hit Groq's 100 RPD free-tier cap and fell back cleanly to `heuristic_fallback`.*
 
 Recurrence ablation (4 recurrence scenarios): **50.00%** top-1 accuracy with episodic memory vs **25.00%** without memory.
 
@@ -130,9 +133,9 @@ cd frontend && npm run build
 ## Verification Status
 
 - **Implemented & Automated-Test Verified:** AI service `x-internal-secret` auth, production weak-secret rejection, atomic HITL approval (`409` on 10 concurrent threads on real PostgreSQL), `action_executions` idempotency & crash recovery, callback ownership/proposal verification, monitor chart IDOR fix, outbound SSRF guard, trigger-storm dedupe/budgeting on real Redis/Postgres, `<UNTRUSTED_TELEMETRY>` prompt-injection defenses, `mode=agent` bounded loop, real `escalate_incident_report`, demo simulator gating (`ENABLE_DEMO=true`), SDK tests, and Vite build.
-- **Live Integration Verified:** Docker Compose local stack (`./scripts/smoke_prod.sh`), container auth check (`health: 200`, `unauth /mcp/tools: 401`), GitHub Actions CI (`ubuntu-24.04` with PostgreSQL 16 + `pgvector` and Redis), and EC2 `docker-compose.prod.yml` deployment (`/api/health` 200).
+- **Live Integration Verified:** Docker Compose local stack (`./scripts/smoke_prod.sh`), container auth check (`health: 200`, `unauth /mcp/tools: 401`), Playwright E2E (`2/2` approve + reject flows in `frontend/tests/smoke.spec.mjs`), live Groq evaluation (`--live-groq --limit 6`), GitHub Actions CI (`ubuntu-24.04` with PostgreSQL 16 + `pgvector` and Redis), and EC2 `docker-compose.prod.yml` deployment (`/api/health` 200).
 - **Mocked:** `scripted_llm` evaluation runs, `MemoryStore`/`ScriptedCursor` unit tests, and SDK HTTP mocks.
-- **Not Implemented / Pending:** Live Groq evaluation summary (`--live-groq` results committed), Playwright E2E execution (`frontend/tests/smoke.spec.mjs`), and `langgraph-checkpoint-postgres` (uses `MemorySaver` + database-backed state reconstruction on restart).
+- **Not Implemented / Pending:** `langgraph-checkpoint-postgres` (uses `MemorySaver` + database-backed state reconstruction on restart).
 
 ---
 

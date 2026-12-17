@@ -178,40 +178,81 @@ class InvestigationRunner:
         return ("claimed", self.store.get_investigation(investigation_id=investigation_id, user_id=req.user_id))
 
     async def recover_interrupted_executions(self, limit: int = 20) -> list[dict[str, Any]]:
-        """Reconcile any approved/executing investigations interrupted by a process crash."""
-        recoverable = self.store.list_recoverable_investigations(limit=limit)
-        recovered: list[dict[str, Any]] = []
-        nodes = create_agent_nodes(self.deps)
+        """Reconcile any approved/executing investigations interrupted by a process crash.
 
-        for row in recoverable:
-            rehydrated: InvestigationState = {
-                "investigation_id": str(row["id"]),
-                "thread_id": row["thread_id"],
-                "user_id": str(row["user_id"]),
-                "trigger_type": row.get("trigger_type", "manual"),
-                "service_name": row.get("service_name"),
-                "title": row.get("title", ""),
-                "severity": row.get("severity", "high"),
-                "root_cause": row.get("root_cause", ""),
-                "confidence": float(row.get("confidence", 0.0)),
-                "blast_radius": row.get("blast_radius") or [],
-                "similar_incidents": row.get("similar_incidents") or [],
-                "proposed_action": row.get("proposed_action") or {},
-                "timeline": row.get("timeline") or [],
-                "mode": row.get("mode", "pipeline"),
-                "agent_trace": row.get("agent_trace") or [],
-                "human_decision": row.get("human_decision") or "approved",
-                "human_comment": row.get("human_comment") or "Recovered after process restart",
-                "decided_by": row.get("decided_by") or str(row["user_id"]),
-                "execution_key": row.get("execution_key") or f"exec-{row['id']}",
-            }
-            step1 = await nodes["execute_action"](rehydrated)
-            rehydrated.update(step1)
-            await nodes["finalize_postmortem"](rehydrated)
-            updated = self.store.get_investigation(investigation_id=str(row["id"]), user_id=str(row["user_id"]))
-            if updated:
-                recovered.append(updated)
-        return recovered
+        Uses PostgreSQL advisory lock (904217) when available so concurrent recovery
+        workers never claim the same interrupted investigation simultaneously.
+        """
+        lock_conn = None
+        lock_acquired = True
+        conn_factory = getattr(self.store, "_conn_factory", None)
+        if callable(conn_factory):
+            try:
+                lock_conn = conn_factory().__enter__()
+                with lock_conn.cursor() as cur:
+                    cur.execute("SELECT pg_try_advisory_lock(904217) AS locked")
+                    row = cur.fetchone()
+                    lock_acquired = bool(row.get("locked") if isinstance(row, dict) else row[0])
+            except Exception:
+                lock_acquired = True
+                if lock_conn is not None:
+                    try:
+                        lock_conn.close()
+                    except Exception:
+                        pass
+                    lock_conn = None
+
+        if not lock_acquired:
+            if lock_conn is not None:
+                try:
+                    lock_conn.close()
+                except Exception:
+                    pass
+            return []
+
+        try:
+            recoverable = self.store.list_recoverable_investigations(limit=limit)
+            recovered: list[dict[str, Any]] = []
+            nodes = create_agent_nodes(self.deps)
+
+            for row in recoverable:
+                rehydrated: InvestigationState = {
+                    "investigation_id": str(row["id"]),
+                    "thread_id": row["thread_id"],
+                    "user_id": str(row["user_id"]),
+                    "trigger_type": row.get("trigger_type", "manual"),
+                    "service_name": row.get("service_name"),
+                    "title": row.get("title", ""),
+                    "severity": row.get("severity", "high"),
+                    "root_cause": row.get("root_cause", ""),
+                    "confidence": float(row.get("confidence", 0.0)),
+                    "blast_radius": row.get("blast_radius") or [],
+                    "similar_incidents": row.get("similar_incidents") or [],
+                    "proposed_action": row.get("proposed_action") or {},
+                    "timeline": row.get("timeline") or [],
+                    "mode": row.get("mode", "pipeline"),
+                    "agent_trace": row.get("agent_trace") or [],
+                    "human_decision": row.get("human_decision") or "approved",
+                    "human_comment": row.get("human_comment") or "Recovered after process restart",
+                    "decided_by": row.get("decided_by") or str(row["user_id"]),
+                    "execution_key": row.get("execution_key") or f"exec-{row['id']}",
+                }
+                step1 = await nodes["execute_action"](rehydrated)
+                rehydrated.update(step1)
+                await nodes["finalize_postmortem"](rehydrated)
+                updated = self.store.get_investigation(investigation_id=str(row["id"]), user_id=str(row["user_id"]))
+                if updated:
+                    recovered.append(updated)
+            return recovered
+        finally:
+            if lock_conn is not None:
+                try:
+                    with lock_conn.cursor() as cur:
+                        cur.execute("SELECT pg_advisory_unlock(904217)")
+                    lock_conn.commit()
+                    lock_conn.close()
+                except Exception:
+                    pass
 
 
 _runner: Optional[InvestigationRunner] = None
