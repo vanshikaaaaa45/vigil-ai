@@ -103,7 +103,7 @@ jobs:
           DATABASE_URL: postgresql://vigil:vigil_ci_pass@localhost:5432/vigil
           REDIS_URL: redis://localhost:6379
           INTERNAL_SERVICE_SECRET: ci-internal-secret
-        run: node --test tests/*.test.js
+        run: node --test --test-concurrency=1 tests/*.test.js
 
       - name: Run Node SDK tests
         working-directory: vigil-sdk

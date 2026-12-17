@@ -289,7 +289,7 @@ test('real Postgres & Redis: trigger storm dedupe, ownership check, and demo gat
     } finally {
       if (prevAllowLocal === undefined) delete process.env.ALLOW_LOCAL_MONITOR_URLS;
       else process.env.ALLOW_LOCAL_MONITOR_URLS = prevAllowLocal;
-      mockSrv.close();
+      await new Promise((resolve) => mockSrv.close(() => resolve()));
     }
 
     // 6) Truthful escalation: no destination configured -> 422
@@ -325,8 +325,8 @@ test('real Postgres & Redis: trigger storm dedupe, ownership check, and demo gat
   } finally {
     await require('../workers/ping').closePingWorker().catch(() => {});
     await require('../config/db').pool.end().catch(() => {});
-    require('../config/redis').redis.disconnect();
+    await require('../config/redis').redis.quit().catch(() => require('../config/redis').redis.disconnect());
     await pool.end().catch(() => {});
-    redis.disconnect();
+    await redis.quit().catch(() => redis.disconnect());
   }
 });
