@@ -2,7 +2,7 @@ const router  = require('express').Router();
 const limit   = require('express-rate-limit');
 const { requireAuth, requireApiKey, requireAuthOrApiKey } = require('../middlewares/auth');
 const { keyRateLimit } = require('../middlewares/keyRateLimit');
-const { requireTeamAccess, requireRole, resolveTeamOwner } = require('../middlewares/team');
+const { requireTeamAccess, requireRole, resolveTeamOwner, requireTeamWriteAccess } = require('../middlewares/team');
 const teams = require('../controllers/teams');
 const ai    = require('../controllers/ai');
 
@@ -141,9 +141,9 @@ router.delete('/teams/:teamId/members/:userId',            requireAuth, requireT
 router.get ('/ai/status',                      requireAuth, ai.status);
 router.get ('/ai/investigations',              requireAuth, resolveTeamOwner, ai.list);
 router.get ('/ai/investigations/:id',          requireAuth, resolveTeamOwner, ai.get);
-router.post('/ai/investigate',                 requireAuth, resolveTeamOwner, ai.investigate);
-router.post('/ai/investigations/:id/approve',  requireAuth, resolveTeamOwner, ai.approve);
-router.post('/ai/simulate-outage',             requireAuth, resolveTeamOwner, ai.simulateOutage);
+router.post('/ai/investigate',                 requireAuth, resolveTeamOwner, requireTeamWriteAccess, ai.investigate);
+router.post('/ai/investigations/:id/approve',  requireAuth, resolveTeamOwner, requireTeamWriteAccess, ai.approve);
+router.post('/ai/simulate-outage',             requireAuth, resolveTeamOwner, requireTeamWriteAccess, ai.simulateOutage);
 router.post('/ai/internal/execute-action',     ai.executeInternalAction);
 
 // ── Health & Readiness ────────────────────────────────────────────

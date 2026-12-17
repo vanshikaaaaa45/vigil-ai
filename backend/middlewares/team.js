@@ -38,7 +38,7 @@ const requireRole = (...roles) => (req, res, next) => {
   next();
 };
 
-// Sets req.dataUserId = the team owner's user_id
+// Sets req.dataUserId = the team owner's user_id and req.teamRole = caller's role in that team
 // All data queries should use req.dataUserId instead of req.user.id
 // This makes Vanshika (viewer) see Vibha's (owner) monitors/logs/relay
 const resolveTeamOwner = async (req, res, next) => {
@@ -46,11 +46,12 @@ const resolveTeamOwner = async (req, res, next) => {
     const teamId = req.headers['x-team-id'];
     if (!teamId) {
       req.dataUserId = req.user.id;
+      req.teamRole = 'owner';
       return next();
     }
 
     const { rows } = await query(
-      `SELECT t.owner_id
+      `SELECT t.owner_id, tm.role
        FROM teams t
        JOIN team_members tm ON t.id = tm.team_id
        WHERE t.id = $1 AND tm.user_id = $2`,
@@ -59,16 +60,28 @@ const resolveTeamOwner = async (req, res, next) => {
 
     if (!rows[0]) {
       req.dataUserId = req.user.id;
+      req.teamRole = 'owner';
       return next();
     }
 
     // Use team owner's data — so all members see the same monitors/logs
     req.dataUserId = rows[0].owner_id;
+    req.teamRole = rows[0].role;
     next();
   } catch {
     req.dataUserId = req.user.id;
+    req.teamRole = 'owner';
     next();
   }
 };
 
-module.exports = { requireTeamAccess, requireRole, resolveTeamOwner };
+const requireTeamWriteAccess = (req, res, next) => {
+  if (req.teamRole === 'viewer') {
+    return res.status(403).json({
+      error: 'Viewers have read-only access in this team',
+    });
+  }
+  next();
+};
+
+module.exports = { requireTeamAccess, requireRole, resolveTeamOwner, requireTeamWriteAccess };

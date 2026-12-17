@@ -260,3 +260,29 @@ test('approval proxy (controllers/ai.js) enforces req.dataUserId || req.user.id 
     aiClient.getInvestigation = origGet;
   }
 });
+
+test('requireTeamWriteAccess blocks team viewers with 403 and allows members/admins/owners', () => {
+  const { requireTeamWriteAccess } = require('../middlewares/team');
+
+  const makeRes = () => {
+    const out = { statusCode: 200, body: null };
+    return {
+      status(c) { out.statusCode = c; return this; },
+      json(d) { out.body = d; return out; },
+      _out: out,
+    };
+  };
+
+  let nextCalled = false;
+  const viewerRes = makeRes();
+  requireTeamWriteAccess({ teamRole: 'viewer' }, viewerRes, () => { nextCalled = true; });
+  assert.equal(nextCalled, false);
+  assert.equal(viewerRes._out.statusCode, 403);
+
+  for (const role of ['member', 'admin', 'owner']) {
+    let passed = false;
+    const okRes = makeRes();
+    requireTeamWriteAccess({ teamRole: role }, okRes, () => { passed = true; });
+    assert.equal(passed, true, `Expected role ${role} to pass`);
+  }
+});
