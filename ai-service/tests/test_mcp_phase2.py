@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import math
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from decimal import Decimal
 from uuid import UUID
 
 from fastapi.testclient import TestClient
@@ -114,7 +116,7 @@ def test_telemetry_repo_enforces_user_id_and_serializes_types():
             [{"service": "payments-api", "level": "error", "event_count": 12, "latest_at": now}],
             [{"id": sample_id, "rule_name": "5xx burst", "count": 12, "fired_at": now}],
             [{"delivery_id": sample_id, "status": "failed", "http_status": 502, "channel_slug": "stripe-hooks", "received_at": now}],
-            [{"id": sample_id, "service_name": "payments-api", "summary_text": "pool exhausted", "resolution_text": "restart", "created_at": now, "similarity": 0.91}],
+            [{"id": sample_id, "service_name": "payments-api", "summary_text": "pool exhausted", "resolution_text": "restart", "created_at": now, "similarity": Decimal("0.9100")}],
         ]
     )
 
@@ -144,7 +146,9 @@ def test_telemetry_repo_enforces_user_id_and_serializes_types():
     assert relay["deliveries"][0]["http_status"] == 502
 
     sim = repo.search_similar_incidents(tenant, summary_text="payments-api pool exhausted")
+    assert isinstance(sim["matches"][0]["similarity"], float)
     assert sim["matches"][0]["similarity"] == 0.91
+    assert json.dumps(sim)
 
     # Every single SQL statement must bind tenant user_id
     assert len(cursor.calls) == 9

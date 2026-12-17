@@ -7,6 +7,7 @@ import math
 import os
 import re
 from datetime import datetime
+from decimal import Decimal
 from typing import Any, Callable, Optional
 from uuid import UUID
 
@@ -84,11 +85,13 @@ def format_pgvector(vec: list[float]) -> str:
 
 
 def _json_safe(value: Any) -> Any:
-    """Recursively convert DB driver types (datetime, UUID) to JSON-safe values."""
+    """Recursively convert DB driver types (datetime, UUID, Decimal) to JSON-safe values."""
     if isinstance(value, datetime):
         return value.isoformat()
     if isinstance(value, UUID):
         return str(value)
+    if isinstance(value, Decimal):
+        return float(value)
     if isinstance(value, dict):
         return {str(k): _json_safe(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
