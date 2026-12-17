@@ -134,6 +134,18 @@ async function assertSafeOutboundUrl(rawUrl, options = {}) {
   return res.url;
 }
 
+function createPinnedLookup(pinnedIp, family) {
+  return (_hostname, opts, cb) => {
+    if (typeof opts === 'function') {
+      return opts(null, pinnedIp, family);
+    }
+    if (opts && opts.all) {
+      return cb(null, [{ address: pinnedIp, family }]);
+    }
+    return cb(null, pinnedIp, family);
+  };
+}
+
 /**
  * Centralized SSRF-safe outbound HTTP transport.
  * Resolves DNS once, pins the validated IP onto the socket lookup while preserving
@@ -160,9 +172,7 @@ async function safeHttpRequest(rawUrl, options = {}) {
   }
 
   const resolved = await resolveAndPinUrl(rawUrl, { allowLocalDev, lookupFn });
-  const pinnedLookup = (_hostname, _opts, cb) => {
-    cb(null, resolved.pinnedIp, resolved.family);
-  };
+  const pinnedLookup = createPinnedLookup(resolved.pinnedIp, resolved.family);
 
   const httpAgent = new http.Agent({ lookup: pinnedLookup });
   const httpsAgent = new https.Agent({ lookup: pinnedLookup, servername: resolved.parsed.hostname });
@@ -186,6 +196,7 @@ async function safeHttpRequest(rawUrl, options = {}) {
 module.exports = {
   assertSafeOutboundUrl,
   resolveAndPinUrl,
+  createPinnedLookup,
   safeHttpRequest,
   isPrivateOrUnsafeIp,
 };

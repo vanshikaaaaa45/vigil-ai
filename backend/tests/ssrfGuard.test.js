@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { assertSafeOutboundUrl, isPrivateOrUnsafeIp } = require('../utils/ssrfGuard');
+const { assertSafeOutboundUrl, createPinnedLookup, isPrivateOrUnsafeIp } = require('../utils/ssrfGuard');
 
 test('isPrivateOrUnsafeIp blocks loopback, RFC1918, and AWS IMDS', () => {
   assert.equal(isPrivateOrUnsafeIp('127.0.0.1'), true);
@@ -64,4 +64,25 @@ test('isPrivateOrUnsafeIp and assertSafeOutboundUrl block alternate IP encodings
     () => assertSafeOutboundUrl('http://0177.0.0.1/admin'),
     /SSRF protection/
   );
+});
+
+test('createPinnedLookup handles Node 20+ autoSelectFamily (all: true) and single-address callbacks', () => {
+  const lookup = createPinnedLookup('93.184.216.34', 4);
+
+  lookup('example.com', (err, address, family) => {
+    assert.equal(err, null);
+    assert.equal(address, '93.184.216.34');
+    assert.equal(family, 4);
+  });
+
+  lookup('example.com', { all: false }, (err, address, family) => {
+    assert.equal(err, null);
+    assert.equal(address, '93.184.216.34');
+    assert.equal(family, 4);
+  });
+
+  lookup('example.com', { all: true }, (err, addresses) => {
+    assert.equal(err, null);
+    assert.deepEqual(addresses, [{ address: '93.184.216.34', family: 4 }]);
+  });
 });
