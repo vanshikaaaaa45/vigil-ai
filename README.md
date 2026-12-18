@@ -4,7 +4,14 @@
 
 > **Watch** (Uptime Monitors) · **Stream** (Logs & Alert Rules) · **Relay** (Webhooks) · **AI War Room** (LangGraph + FastMCP + pgvector + Human-in-the-Loop)
 
-VIGIL-AI combines a multi-tenant observability backend (Node.js, Express, BullMQ, PostgreSQL, Redis) with an internal Python FastAPI AI investigation service (LangGraph + FastMCP + pgvector). When failures occur across uptime checks, log alert rules, or webhook deliveries, VIGIL correlates cross-pillar telemetry, proposes an allowlisted remediation action, and pauses at an atomic **Human-in-the-Loop (HITL)** approval gate before executing any side effects.
+- **Live Demo (AWS EC2):** `http://13.239.146.191` *(login required; `ENABLE_DEMO=false` in production)*
+- **GitHub:** `https://github.com/vanshikaaaaa45/vigil-ai`
+
+---
+
+## Overview & Problem Solved
+
+When production incidents hit, engineers lose critical MTTR jumping between uptime monitors, application logs, and webhook delivery queues before deciding on a safe fix. **VIGIL-AI** unifies all three observability pillars with an internal Python FastAPI + LangGraph investigation service. When a failure occurs, VIGIL-AI correlates cross-pillar telemetry through a 6-tool read-only FastMCP server, recalls similar past incidents via `pgvector`, proposes an allowlisted remediation action, and pauses at an **atomic Human-in-the-Loop (HITL) approval gate** before executing any side effects.
 
 ---
 
@@ -16,9 +23,9 @@ React 18 + Vite UI (AI War Room · Watch · Stream · Relay)
         ▼
 Node.js + Express + BullMQ Backend (:5001)
   ├─ Watch Ping Worker  (down / SLA breach) ────────┐
-  ├─ Stream Alert Rules (error log bursts) ──────────┼─► aiTriggerGuard (rate/cooldown/dedupe/budget)
+  ├─ Stream Alert Rules (error log bursts) ──────────┼─► aiTriggerGuard (Postgres advisory lock + Redis Lua)
   ├─ Relay Webhook Fanout (final delivery fail) ─────┤     └─► POST /investigate (x-internal-secret)
-  └─ Demo Simulator (/api/ai/simulate-outage, ENABLE_DEMO=true)
+  └─ Demo Simulator (/api/ai/simulate-outage, dev) ──┘
                                                      ▼
                                      Python FastAPI AI Service (internal :8001)
                                        ├─ mode=pipeline (default): triage -> gather_telemetry -> recall_memory -> synthesize_rca
@@ -26,29 +33,31 @@ Node.js + Express + BullMQ Backend (:5001)
                                        ├─ [HITL PAUSE: atomic DB claim + interrupt_before execute_action]
                                        ├─ FastMCP Server (6 tenant-isolated tools, stdio & in-process)
                                        └─ ActionExecutor ──► POST /api/ai/internal/execute-action
-                                                     │        └─► action_executions (atomic claim & idempotency)
+                                                     │        └─► action_executions (atomic lease & idempotency)
                                                      ▼
                            PostgreSQL 16 + pgvector (:5433)  &  Redis 7 (:6380)
 ```
 
 ---
 
-## Key Features
+## How the End-to-End Workflow Works
 
-### Observability SaaS Layer
-- **Watch (Uptime):** Scheduled BullMQ HTTP checks with latency/SLA tracking, maintenance windows, and automatic incident creation/resolution.
-- **Stream (Logs & Alerts):** Structured log ingestion (`X-API-Key` or JWT) with configurable alert rules and cooldowns.
-- **Relay (Webhooks):** Event ingestion, HMAC-signed webhook fanout with retries, and delivery audit logs.
+1. **Incident Trigger & Deduplication:** A BullMQ ping failure (`Watch`), sliding-window log alert (`Stream`), or exhausted webhook retry (`Relay`) calls `aiTriggerGuard`, which acquires a PostgreSQL advisory lock for open-investigation deduplication and atomically reserves cooldown/daily-budget quota via a Redis Lua script.
+2. **Telemetry Gathering (`pipeline` or `agent`):**
+   - `mode=pipeline` *(default, also used by the War Room manual modal)* runs a deterministic LangGraph flow that queries all 6 FastMCP telemetry tools in parallel.
+   - `mode=agent` *(available via `POST /api/ai/investigate` with `mode="agent"`)* runs a bounded `ChatGroq.bind_tools` loop (`agent_max_steps=6`, `agent_max_tokens=12000`, `agent_timeout_seconds=30s`, strict `extra="forbid"` Pydantic argument schemas, server-injected `user_id`, and `agent_trace` persistence).
+3. **Episodic Memory & RCA:** `recall_memory` queries `incident_memory_vectors` (`pgvector`) scoped by `user_id`. `synthesize_rca` generates a structured `RCADiagnosis` (falling back deterministically to `_heuristic_rca` if Groq is unavailable/rate-limited) and pauses at `interrupt_before=["execute_action"]`.
+4. **Atomic HITL Approval & Execution:** An engineer approves or rejects in the React War Room. `claim_investigation_for_resolution` atomically claims `WHERE status='awaiting_approval'` (returning `409 Conflict` to concurrent approvers), verifies the canonical SHA-256 `proposal_hash`, acquires an `action_executions` lease, and executes one of 4 allowlisted actions (`replay_relay_deliveries`, `trigger_monitor_check`, `create_maintenance_window`, `escalate_incident_report`).
 
-### Agentic AI & Remediation Layer
-- **Two Investigation Modes:**
-  - `mode=pipeline` *(default)*: Deterministic LangGraph workflow gathering cross-pillar evidence in parallel via FastMCP.
-  - `mode=agent`: Bounded LLM tool-calling loop (`MAX_STEPS=6`, token/time budgets, duplicate-call detection, Pydantic argument validation, server-side `user_id` injection, and full `agent_trace` persistence).
-- **6 Tenant-Scoped FastMCP Tools (`mcp==1.12.4`):** `get_monitor_metrics`, `get_past_incidents`, `search_logs`, `get_error_spikes`, `get_failed_relay_deliveries`, and `search_similar_incidents`.
-- **Approval & Execution Lifecycle:** `investigating` → `awaiting_approval` → `approved` → `executing` → `completed` (or `execution_failed`). Approval uses an atomic SQL claim (`WHERE status='awaiting_approval' RETURNING *`) returning `409 Conflict` on concurrent/duplicate approvals, backed by `action_executions` (`UNIQUE (investigation_id, execution_key)`) and startup crash recovery.
-- **Real Escalation:** `escalate_incident_report` sends notifications through SSRF-guarded Slack-compatible webhooks (5s timeout, bounded retries) and existing SMTP email.
-- **Episodic Memory (`pgvector`):** Configurable `EMBEDDING_BACKEND=hash|minilm` (`hash` is deterministic lexical n-gram hashing by default; `minilm` uses `all-MiniLM-L6-v2` when `sentence-transformers` is installed).
-- **Security & Cost Controls:** Constant-time `x-internal-secret` auth on all non-`/health` AI endpoints, port `8001` unpublished in Compose, strict callback verification against persisted `proposed_action`, IDOR ownership checks (including monitor charts), outbound SSRF guard (IPv4/IPv6/alternate encodings/redirects), `<UNTRUSTED_TELEMETRY>` prompt-injection delimiters, and Redis/Postgres trigger-storm deduplication & daily budgets.
+---
+
+## Key Features & Security Controls
+
+- **Watch, Stream & Relay:** BullMQ HTTP checks with maintenance windows, structured log ingestion (`X-API-Key` / JWT) with Socket.IO live streaming, and HMAC-SHA256 signed webhook delivery with exponential retries (`5s`, `30s`, `120s`).
+- **6 Tenant-Scoped FastMCP Tools (`mcp==1.12.4`):** `get_monitor_metrics`, `get_past_incidents`, `search_logs`, `get_error_spikes`, `get_failed_relay_deliveries`, and `search_similar_incidents` (in-process & `stdio` transports).
+- **Crash Recovery:** Missing `MemorySaver` snapshots on restart trigger PostgreSQL state rehydration, and a 30s background `_recovery_loop` (`pg_try_advisory_lock(904217)`) reconciles interrupted `approved`/`executing` runs.
+- **Security Hardening:** Constant-time `x-internal-secret` auth, port `8001` unpublished on host, outbound DNS-pinned SSRF guard (`backend/utils/ssrfGuard.js`), `<UNTRUSTED_TELEMETRY>` prompt-injection delimiters with byte caps, team RBAC (`viewer` blocked from mutations), and IDOR ownership checks.
+- **Episodic Memory (`pgvector`):** Configurable `EMBEDDING_BACKEND=hash|minilm` (`hash` is deterministic 384-dim lexical n-gram hashing by default; `minilm` uses `all-MiniLM-L6-v2` when `sentence-transformers` is installed).
 
 ---
 
@@ -74,53 +83,42 @@ docker compose up -d --build
 
 - **React War Room UI:** `http://localhost:5173`
 - **Node.js API:** `http://localhost:5001/api/health`
-- **Python AI Service:** Internal to `vigil-net` (port `8001` is not published on the host)
-- **PostgreSQL + pgvector:** `localhost:5433`
-- **Redis:** `localhost:6380`
+- **Python AI Service:** Internal to `vigil-net` (port `8001` not published on host)
+- **PostgreSQL + pgvector:** `localhost:5433` · **Redis:** `localhost:6380`
 
-To run the API smoke check (with `ENABLE_DEMO=true` in local dev):
+Run the local smoke check (with `ENABLE_DEMO=true`):
 ```bash
 BASE_URL=http://localhost:5001 ./scripts/smoke_prod.sh
 ```
 
 ---
 
-## Evaluation Results
+## Evaluation & Test Results
 
-Deterministic, non-LLM-judge scoring across 20 scenarios (12 standard, 4 noisy/insufficient-evidence, 4 recurrence) in [ai-service/eval/](ai-service/eval/run_eval.py):
+### Investigation Evaluation (`ai-service/eval/run_eval.py`)
+Deterministic scoring across 20 scenarios (12 standard, 4 noisy/insufficient-evidence, 4 recurrence) in `ai-service/eval/results/eval_results.json`:
 
-| Mode | Status | Root-Cause Top-1 | Action Correct | Blast Precision / Recall | Avg Tool Calls | Avg Latency | Avg Tokens |
+| Mode | Execution Type | Root-Cause Top-1 | Action Correct | Blast P / R | Avg Tool Calls | Avg Latency | Avg Tokens |
 |---|---|---:|---:|---:|---:|---:|---:|
-| `heuristic` (20 scenarios) | `EXECUTED_HEURISTIC` | 90.00% | 100.00% | 100.00% / 100.00% | 6.0 | 1.78 ms | 0 |
-| `pipeline+scripted_llm` (20 scenarios) | `EXECUTED_MOCK` | 100.00% | 100.00% | 100.00% / 100.00% | 6.0 | 1.68 ms | 0 |
-| `agent+scripted_llm` (20 scenarios) | `EXECUTED_MOCK` | 90.00% | 100.00% | 100.00% / 100.00% | 3.2 | 1.88 ms | 619.5 |
+| `heuristic` (20 scenarios) | `EXECUTED_HEURISTIC` | 90.00% | 100.00% | 100% / 100% | 6.0 | 1.78 ms | 0 |
+| `pipeline+scripted_llm` (20) | `EXECUTED_MOCK` | 100.00% | 100.00% | 100% / 100% | 6.0 | 1.68 ms | 0 |
+| `agent+scripted_llm` (20) | `EXECUTED_MOCK` | 90.00% | 100.00% | 100% / 100% | 3.2 | 1.88 ms | 619.5 |
 | `pipeline+groq` (6 scenarios) | `EXECUTED_REAL_SERVICE` | 83.33% | 66.67% | 69.45% / 75.00% | 6.0 | 1739.17 ms | 0 |
-| `agent+groq` (6 scenarios*) | `EXECUTED_REAL_SERVICE` | 100.00% | 33.33% | 100.00% / 91.67% | 1.83 | 15909.95 ms | 2053.3 |
+| `agent+groq` (6 scenarios*) | `EXECUTED_REAL_SERVICE` | 100.00% | 33.33% | 100% / 91.67% | 1.83 | 15909.95 ms | 2053.3 |
 
-*\*Note: On `agent+groq`, the last 3 scenarios hit Groq's 100 RPD free-tier cap and fell back cleanly to `heuristic_fallback`.*
+*\*On `agent+groq`, the last 3 scenarios hit Groq's 100 RPD free-tier cap and fell back cleanly to `heuristic_fallback`. Recurrence ablation (4 scenarios): **50.00%** top-1 accuracy with episodic memory vs **25.00%** without memory.*
 
-Recurrence ablation (4 recurrence scenarios): **50.00%** top-1 accuracy with episodic memory vs **25.00%** without memory.
-
-Run locally:
-```bash
-cd ai-service
-.venv/bin/python -m eval.run_eval
-# With live Groq key:
-.venv/bin/python -m eval.run_eval --live-groq
-```
-
----
-
-## Running Tests
+### Running Tests
 
 ```bash
-# Python AI Service (25 tests, including real pgvector Postgres 10-thread concurrency & crash recovery)
-cd ai-service
-TEST_DATABASE_URL="postgresql://vigil:vigil_dev_pass@localhost:5433/vigil" .venv/bin/pytest -v tests/
+# Python unit tests (27 unit tests)
+cd ai-service && .venv/bin/pytest -v tests/ --ignore=tests/test_postgres_integration.py
 
-# Node.js Backend (10 tests: SSRF, trigger storms, callback verification, monitor chart IDOR, real Postgres & Redis)
-cd backend
-TEST_DATABASE_URL="postgresql://vigil:vigil_dev_pass@localhost:5433/vigil" TEST_REDIS_URL="redis://localhost:6380" node --test tests/*.test.js
+# Python real PostgreSQL + pgvector integration tests (10-thread concurrency, idempotency, crash recovery)
+TEST_DATABASE_URL="postgresql://vigil:vigil_dev_pass@localhost:5433/vigil" .venv/bin/pytest -v tests/test_postgres_integration.py
+
+# Node.js unit & real Postgres/Redis integration tests
+cd backend && TEST_DATABASE_URL="postgresql://vigil:vigil_dev_pass@localhost:5433/vigil" TEST_REDIS_URL="redis://localhost:6380" node --test tests/*.test.js
 
 # SDKs & Frontend Build
 cd vigil-sdk-py && ../ai-service/.venv/bin/pytest -v test_vigil_client.py
@@ -128,26 +126,20 @@ cd vigil-sdk && NODE_PATH=../backend/node_modules node --test test/index.test.js
 cd frontend && npm run build
 ```
 
----
-
-## Verification Status
-
-- **Implemented & Automated-Test Verified:** AI service `x-internal-secret` auth, production weak-secret rejection, atomic HITL approval (`409` on 10 concurrent threads on real PostgreSQL), `action_executions` idempotency & crash recovery, callback ownership/proposal verification, monitor chart IDOR fix, outbound SSRF guard, trigger-storm dedupe/budgeting on real Redis/Postgres, `<UNTRUSTED_TELEMETRY>` prompt-injection defenses, `mode=agent` bounded loop, real `escalate_incident_report`, demo simulator gating (`ENABLE_DEMO=true`), SDK tests, and Vite build.
-- **Live Integration Verified:** Docker Compose local stack (`./scripts/smoke_prod.sh`), container auth check (`health: 200`, `unauth /mcp/tools: 401`), Playwright E2E (`2/2` approve + reject flows in `frontend/tests/smoke.spec.mjs`), live Groq evaluation (`--live-groq --limit 6`), GitHub Actions CI (`ubuntu-24.04` with PostgreSQL 16 + `pgvector` and Redis), and EC2 `docker-compose.prod.yml` deployment (`/api/health` 200).
-- **Mocked:** `scripted_llm` evaluation runs, `MemoryStore`/`ScriptedCursor` unit tests, and SDK HTTP mocks.
-- **Not Implemented / Pending:** `langgraph-checkpoint-postgres` (uses `MemorySaver` + database-backed state reconstruction on restart).
+### Verification Status
+- **Automated Tests:** 27 Python unit tests, real PostgreSQL/`pgvector` concurrency & crash-recovery integration tests, Node.js SSRF/trigger-guard/IDOR tests, and Playwright E2E smoke spec (`frontend/tests/smoke.spec.mjs`).
+- **Live Deployment:** Running on AWS EC2 (`http://13.239.146.191/api/health` returning `200 OK`).
 
 ---
 
 ## Project Structure
 
 ```text
-├── ai-service/          # Python FastAPI, LangGraph (pipeline & agent), FastMCP server, eval suite & pytest
-├── backend/             # Node.js Express API, BullMQ workers, migrations (001-011), SSRF/trigger guards & tests
+├── ai-service/          # FastAPI, LangGraph (pipeline & agent), FastMCP server, eval suite & pytest
+├── backend/             # Node.js Express API, BullMQ workers, SQL migrations (001-012), SSRF/trigger guards
 ├── frontend/            # React 18 + Vite UI (Watch, Stream, Relay, AI War Room) & Playwright smoke spec
 ├── vigil-sdk/           # Node.js telemetry SDK + tests
 ├── vigil-sdk-py/        # Python telemetry SDK + tests
-├── deploy/              # EC2 setup, CloudWatch config & S3 backup scripts
 ├── scripts/             # Production/compose smoke test script
 ├── docker-compose.yml
 └── docker-compose.prod.yml
